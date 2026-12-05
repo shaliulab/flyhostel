@@ -36,6 +36,7 @@ from flyhostel.data.human_validation.cvat.identity import annotate_identity
 from flyhostel.data.human_validation.cvat.sqlite3 import write_validated_identity, write_validated_roi0, write_validated_concatenation
 from flyhostel.data.human_validation.cvat.report import make_report, jump_report, cvat_problem_report
 from flyhostel.data.human_validation.cvat.validation_csv import apply_validation_csv_file
+from flyhostel.data.human_validation.cvat import integration_checks
 from .courtship import prepare_data_for_identity_annnotation_with_courtship
 logger=logging.getLogger(__name__)
 
@@ -670,7 +671,18 @@ def integrate_human_annotations(
         path=os.path.join(folder, f"{name}.feather")
         logger.debug("Saving --> %s", path)
         df.reset_index(drop=True).to_feather(path)
-        
+
+    # one identity per fragment (save-human-annotations refuses to write the tables if it fails)
+    # and every fly in every frame (warning)
+    checks=integration_checks.run_checks(
+        df_identity, df_roi0, number_of_animals, chunksize,
+        dbfile=get_dbfile(get_basedir(experiment)), label="integrate-human-annotations",
+    )
+    integration_checks.report(checks, folder)
+    if not checks["ok"]:
+        logger.error("The integrated tables have fragments with more than one local identity: "
+                     "save-human-annotations will refuse to write them (see %s)",
+                     os.path.join(folder, integration_checks.CHECKS_FILES["summary"]))
 
     groupby=df_identity.groupby("identity")
     print("Number of frames seen")
@@ -681,11 +693,18 @@ def integrate_human_annotations(
     print(groupby.last())
 
 
-def save_human_annotations(experiment, folder, first_frame_number=None, last_frame_number=None, frames_from_annotation=False):
+def save_human_annotations(experiment, folder, first_frame_number=None, last_frame_number=None, frames_from_annotation=False,
+                           allow_fragment_identity_conflicts=False):
+    """
+    Write the integrated tables (IDENTITY_VAL, ROI_0_VAL, CONCATENATION_VAL feathers in folder) to the dbfile.
+    The tables are checked first (integration_checks): nothing is written when a fragment carries more than one
+    local identity (FragmentIdentityError), unless allow_fragment_identity_conflicts.
+    Frames with fewer flies than the experiment's are only reported.
+    """
 
     basedir=get_basedir(experiment)
     dbfile=get_dbfile(basedir)
-    
+
 
     dfs={}
     for name in ["IDENTITY_VAL", "ROI_0_VAL", "CONCATENATION_VAL"]:
@@ -700,6 +719,14 @@ def save_human_annotations(experiment, folder, first_frame_number=None, last_fra
             dfs[name]=dfs[name].loc[
                 (dfs[name]["frame_number"]>=first_frame_number) & (dfs[name]["frame_number"]<=last_frame_number)
             ]
+
+    checks=integration_checks.run_checks(
+        dfs["IDENTITY_VAL"], dfs["ROI_0_VAL"], get_number_of_animals(experiment), get_chunksize(experiment),
+        dbfile=dbfile, label="save-human-annotations",
+    )
+    integration_checks.report(checks, folder)
+    integration_checks.raise_if_conflicts(checks, allow=allow_fragment_identity_conflicts)
+
     write_validated_roi0(dfs["ROI_0_VAL"], dbfile)
     write_validated_identity(dfs["IDENTITY_VAL"], dbfile)
     write_validated_concatenation(dfs["CONCATENATION_VAL"], dbfile)

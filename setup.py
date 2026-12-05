@@ -145,6 +145,7 @@ setup(
             "auto-annotate-qc=flyhostel.data.bin.human_validation.qc:main",
             "integrate-human-annotations=flyhostel.data.bin.human_validation.integrate:main",
             "save-human-annotations=flyhostel.data.bin.human_validation.integrate:save",
+            "check-human-annotations=flyhostel.data.bin.human_validation.check:main",
             "cvat-label-constructor=flyhostel.data.bin.human_validation.label_constructor:main",
             "fh-make-video=flyhostel.data.bin.video:main",
             "fh-make-csv=flyhostel.data.bin.video:save_csv",

@@ -10,6 +10,7 @@ import traceback
 
 from flyhostel.utils import get_basedir, get_dbfile
 from flyhostel.utils.utils import get_chunksize, get_chunk_range_from_zt, get_number_of_animals, load_reference_hour
+from flyhostel.data.human_validation.cvat.integration_checks import FragmentIdentityError
 from flyhostel.data.human_validation.cvat.main import (
     integrate_human_annotations,
     save_human_annotations
@@ -196,6 +197,9 @@ def integrate(args, folder, cmd):
 def save():
 
     ap=get_parser()
+    ap.add_argument("--allow-fragment-identity-conflicts", action="store_true", default=False,
+                    help="Write the tables even if a fragment carries more than one local identity. "
+                         "Without it, nothing is written and the fragments and frames concerned are listed")
     args=ap.parse_args()
 
     if args.folder is None:
@@ -205,10 +209,15 @@ def save():
 
     first_frame_number, last_frame_number=get_frame_interval(args)
 
-    save_human_annotations(
-        args.experiment, folder,
-        first_frame_number=first_frame_number,
-        last_frame_number=last_frame_number,
-        frames_from_annotation=args.frames_from_annotation,
-    )
-
+    try:
+        save_human_annotations(
+            args.experiment, folder,
+            first_frame_number=first_frame_number,
+            last_frame_number=last_frame_number,
+            frames_from_annotation=args.frames_from_annotation,
+            allow_fragment_identity_conflicts=args.allow_fragment_identity_conflicts,
+        )
+    except FragmentIdentityError as error:
+        sys.stdout.flush()    # the summary above, before this line (the validator shows the last lines)
+        print(f"ERROR: nothing written to the database. {error}", file=sys.stderr)
+        sys.exit(2)
