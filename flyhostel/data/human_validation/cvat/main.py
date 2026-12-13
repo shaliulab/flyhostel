@@ -37,6 +37,7 @@ from flyhostel.data.human_validation.cvat.sqlite3 import write_validated_identit
 from flyhostel.data.human_validation.cvat.report import make_report, jump_report, cvat_problem_report
 from flyhostel.data.human_validation.cvat.validation_csv import apply_validation_csv_file
 from flyhostel.data.human_validation.cvat import integration_checks
+from flyhostel.data.human_validation.cvat.stages import stage
 from .courtship import prepare_data_for_identity_annnotation_with_courtship
 logger=logging.getLogger(__name__)
 
@@ -548,11 +549,13 @@ def integrate_human_annotations(
     assert last_frame_number is not None
         
     
+    stage("Applying the human annotations to the tracking")
     new_data=manual_validations(experiment, updated_data, machine_data, first_frame_number=first_frame_number, last_frame_number=last_frame_number, **report_data, folder=folder, source=source)
 
     # required when a fly does not overlap between 2 chunks due to a lag to high between chunks
     annotated_table_file=os.path.join(folder, "validation_lags.csv")
     annotated_table=read_annotated_table(annotated_table_file, first_frame_number, last_frame_number, chunksize)
+    stage("Writing the merged table")
     new_data.to_feather(f"{folder}/new_data.feather")
 
     try:
@@ -582,6 +585,7 @@ def integrate_human_annotations(
 
 
         # cudf refuses object columns holding numbers (e.g. ints stored as object)
+        stage("Propagating identities across chunks")
         new_data = new_data.infer_objects()
         safe_cudf(new_data)
         new_data_cudf = cudf.DataFrame(new_data)
@@ -613,13 +617,16 @@ def integrate_human_annotations(
         raise error
 
     # Save result!
+    stage("Writing integrated table")
     out_file=os.path.join(folder, f"{experiment}.feather")
     logger.debug("Saving ---> %s", out_file)
     out.reset_index(drop=True).to_feather(out_file)
 
     # reports
     pixels_per_mm=get_pixels_per_mm(experiment)
+    stage("Building report (jumps, missing tracks)")
     jump_report(out, folder, number_of_animals, chunksize, pixels_per_mm=pixels_per_mm, images_subfolder=images_subfolder)
+    stage("Building report (frames still with problems)")
     if source=="validator":
         validator_problem_report(out, folder, number_of_animals, pixels_per_mm=pixels_per_mm,
                                  experiment=experiment, chunksize=chunksize)
@@ -627,6 +634,7 @@ def integrate_human_annotations(
         cvat_problem_report(out, folder, experiment, number_of_animals, chunksize, pixels_per_mm=pixels_per_mm)
     df_identity=out[["frame_number", "in_frame_index", "local_identity", "identity", "validated"]].reset_index(drop=True)
 
+    stage("Building report (first / last frame seen)")
     groupby=df_identity.groupby("local_identity")
     logger.debug("Number of frames seen\n%s", groupby.size())
     first_seen=groupby.first()
@@ -667,6 +675,7 @@ def integrate_human_annotations(
     df_concatenation["chunk"]=df_concatenation["frame_number"]//chunksize
     df_concatenation=df_concatenation.groupby(["chunk", "identity", "local_identity"]).first().reset_index()[["chunk", "identity", "local_identity"]]
 
+    stage("Writing validated tables (feathers)")
     for name, df in [("IDENTITY_VAL", df_identity), ("ROI_0_VAL", df_roi0), ("CONCATENATION_VAL", df_concatenation)]:
         path=os.path.join(folder, f"{name}.feather")
         logger.debug("Saving --> %s", path)
@@ -674,6 +683,7 @@ def integrate_human_annotations(
 
     # one identity per fragment (save-human-annotations refuses to write the tables if it fails)
     # and every fly in every frame (warning)
+    stage("Writing checks")
     checks=integration_checks.run_checks(
         df_identity, df_roi0, number_of_animals, chunksize,
         dbfile=get_dbfile(get_basedir(experiment)), label="integrate-human-annotations",
@@ -726,6 +736,7 @@ def save_human_annotations(experiment, folder, first_frame_number=None, last_fra
     )
     integration_checks.report(checks, folder)
     integration_checks.raise_if_conflicts(checks, allow=allow_fragment_identity_conflicts)
+    stage("Writing validated tables to the database")
 
     write_validated_roi0(dfs["ROI_0_VAL"], dbfile)
     write_validated_identity(dfs["IDENTITY_VAL"], dbfile)

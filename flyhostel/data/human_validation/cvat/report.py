@@ -227,9 +227,11 @@ def jump_report(out, folder, number_of_animals, chunksize, pixels_per_mm, images
             df_backup=df.copy()
             df=df.loc[(df["keep"]==True)]
 
+        # the last row has no next one: max_diff (not NaN, whose cast to int64 warned and made every fly look
+        # like it had gaps, logging an empty list)
         diff=np.concatenate([
             df["frame_number"].diff().iloc[1:].tolist(),
-            [np.nan]
+            [max_diff]
         ]).astype(np.int64)
 
 
@@ -242,8 +244,9 @@ def jump_report(out, folder, number_of_animals, chunksize, pixels_per_mm, images
             frames=df["frame_number"].loc[selector].tolist()
             gaps=diff[selector].tolist()
 
-            logger.error("Tracks missing for identity in frames %s: %s", identity, frames)
-            logger.error("Tracks missing for identity with gaps of %s: %s frames", identity, gaps)
+            if frames:
+                logger.error("Tracks missing for identity in frames %s: %s", identity, frames)
+                logger.error("Tracks missing for identity with gaps of %s: %s frames", identity, gaps)
         dist_df.append(df)
 
     dist_df=pd.concat(dist_df, axis=0)
