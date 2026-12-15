@@ -34,12 +34,15 @@ def _drop_table(engine, table_name):
 
 
 def _to_sql(df, table_name, engine):
+    """The table pandas' to_sql(index=True, index_label="id") made (id BIGINT first, same values), without the
+    index SQLAlchemy put on id (ix_<table>_id): nothing queries id, and keeping it up to date cost ~9 s per
+    table of a 12X night plus ~370 MB each (item 167)"""
     if IF_EXISTS == "replace":
         _drop_table(engine, table_name)
-    df.to_sql(
+    df.rename_axis("id").reset_index().to_sql(
         table_name, con=engine,
         if_exists=IF_EXISTS,
-        index=True, index_label="id",
+        index=False,
         chunksize=CHUNKSIZE, method=_sqlite_executemany,
     )
 
@@ -58,10 +61,10 @@ def write_validated_roi0(df, dbfile):
 
     _to_sql(df, table_name, engine)
 
+    # no single-column frame_number index (ROI0_val_fn, item 167): the composite one serves every query on frame_number
     logger.debug("Writing index;")
     with _index_connection(dbfile) as conn:
         cursor=conn.cursor()
-        cursor.execute("CREATE INDEX ROI0_val_fn ON ROI_0_VAL (frame_number);")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_roi_0_val_frame_index ON ROI_0_VAL (frame_number, in_frame_index);")
     return df
 
@@ -78,7 +81,7 @@ def write_validated_identity(df, dbfile):
     logger.debug("Writing index;")
     with _index_connection(dbfile) as conn:
         cursor=conn.cursor()
-        cursor.execute("CREATE INDEX id_val_fn ON IDENTITY_VAL (frame_number);")
+        # no single-column frame_number index (id_val_fn, item 167): the composite one serves every query on frame_number
         cursor.execute("CREATE INDEX id_val_lid ON IDENTITY_VAL (local_identity);")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_identity_val_frame_index_identity ON IDENTITY_VAL (frame_number, in_frame_index, identity);")
 

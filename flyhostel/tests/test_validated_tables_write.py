@@ -1,5 +1,6 @@
 """save-human-annotations' writers (cvat/sqlite3.py) give the tables pandas' to_sql gave before:
-same schema, same values with the same storage classes, the old table replaced, small chunks too."""
+same schema, same values with the same storage classes, the old table replaced, small chunks too;
+without the indexes nothing used (item 167): ROI0_val_fn, id_val_fn and the ix_<table>_id of to_sql."""
 import os
 import sqlite3
 import tempfile
@@ -56,6 +57,10 @@ def _old_writers(roi0, identity, concatenation, dbfile):
     conn.close()
 
 
+# indexes the old writers made that the writers no longer make (item 167)
+DROPPED = {"ROI0_val_fn", "id_val_fn", "ix_ROI_0_VAL_id", "ix_IDENTITY_VAL_id", "ix_CONCATENATION_VAL_id"}
+
+
 def _new_writers(roi0, identity, concatenation, dbfile):
     writers.write_validated_roi0(roi0, dbfile)
     writers.write_validated_identity(identity, dbfile)
@@ -101,7 +106,10 @@ class ValidatedTablesWrite(unittest.TestCase):
         old_dump, new_dump = _dump(old), _dump(new)
         self.assertEqual(old_dump[2], "ok")
         self.assertEqual(new_dump[2], "ok")
-        self.assertEqual(old_dump[0], new_dump[0])
+        old_names = {row[1] for row in old_dump[0]}
+        self.assertTrue(DROPPED <= old_names)
+        self.assertFalse(DROPPED & {row[1] for row in new_dump[0]})
+        self.assertEqual([row for row in old_dump[0] if row[1] not in DROPPED], new_dump[0])
         self.assertEqual(old_dump[1], new_dump[1])
         return new_dump
 
