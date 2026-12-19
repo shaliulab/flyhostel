@@ -25,6 +25,8 @@ from contextlib import closing
 import numpy as np
 import pandas as pd
 
+from flyhostel.data.human_validation.cvat.gap_fill import INTERPOLATED
+
 logger = logging.getLogger(__name__)
 
 # files written next to the tables (in the validation folder) by write_checks
@@ -233,6 +235,8 @@ def run_checks(identity, roi0, number_of_animals, chunksize, dbfile=None, first_
         "ok": conflicts.empty, "label": label, "number_of_animals": int(number_of_animals),
         "first_frame": first_frame, "last_frame": last_frame,
         "conflicts": conflicts, "missing": missing,
+        # rows put on 1-3 frame gaps by gap_fill (validated == 3): counted, not problems
+        "interpolated": int((identity["validated"] == INTERPOLATED).sum()) if "validated" in identity.columns else 0,
     }
     result["summary"] = format_summary(result)
     return result
@@ -272,6 +276,9 @@ def format_summary(result):
                          f"as few as {row['min_flies']} flies, missing {row['missing'] or '?'}")
         if len(missing) > MAX_LISTED:
             lines.append(f"  ... {len(missing) - MAX_LISTED} shorter stretch(es) not listed (see {CHECKS_FILES['missing']})")
+    if result.get("interpolated"):
+        lines.append(f"[INFO] Short gaps filled: {result['interpolated']} fly-frame(s) of 1-3 frame gaps interpolated "
+                     "(validated=3, interpolated_gaps.csv)")
     return "\n".join(lines)
 
 
@@ -307,6 +314,7 @@ def write_checks(result, folder):
             for row in result["missing"].head(1000).to_dict("records")
         ],
         "n_missing_stretches": len(result["missing"]),
+        **({"interpolated_rows": result["interpolated"]} if result.get("interpolated") else {}),
         "files": {key: os.path.basename(path) for key, path in paths.items()},
     }
     with open(paths["json"], "w") as handle:
@@ -432,6 +440,7 @@ def remember(result, folder, stamp, key):
             "stamp": stamp, "key": key,
             "first_frame": result["first_frame"], "last_frame": result["last_frame"],
             "outputs": {name: _file_stamp(paths[name]) for name in ("conflicts.feather", "missing.feather")},
+            **({"interpolated": int(result["interpolated"])} if result.get("interpolated") else {}),
         }
         temporary = paths["record.json"] + ".tmp"
         with open(temporary, "w") as handle:
@@ -466,7 +475,7 @@ def recall(folder, stamp, key, label=""):
     result = {
         "ok": conflicts.empty, "label": label, "number_of_animals": key["number_of_animals"],
         "first_frame": record["first_frame"], "last_frame": record["last_frame"],
-        "conflicts": conflicts, "missing": missing,
+        "conflicts": conflicts, "missing": missing, "interpolated": int(record.get("interpolated", 0)),
     }
     result["summary"] = format_summary(result)
     return result

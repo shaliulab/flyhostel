@@ -9,6 +9,15 @@ The validator keeps them in <folder>/validator_annotations.db (folder = <basedir
 label is a local identity ("1".."N"), a tag of the CVAT vocabulary (FMB, NEW-FRAGMENT, CROSSING)
 or "" (not assigned: ignored, like UNASSIGNED boxes in CVAT).
 
+Labels of whole fragments, given without a box (the validator's swap completion, fragment solver and decisions):
+
+    fragment_batches (id, t, author, kind, note, params, n, undone)
+    fragment_labels  (id, batch, chunk, fragment, first_frame, last_frame, label, priority, margin, reason, author, t)
+
+The label of a fragment is the one of its rows in a batch not undone with the highest priority, then the latest
+(label NULL or "": cleared). load_fragment_labels reads them, select_fragment_labels keeps those no box a person
+saved contradicts: a box always wins over them.
+
 load_validator_annotations returns the same as cvat_integration.get_annotations, so the rest of
 integrate_human_annotations does not know where the boxes come from: each box becomes the
 rectangle contour CVAT exports for a box, already in original resolution (block size 1).
@@ -183,3 +192,106 @@ def validator_problem_report(out, folder, number_of_animals, pixels_per_mm, max_
               f"({chunk}{row['n_frames']} frames): {row['problems']}"
               + (f"\n    {row['url']}" if row["url"] else ""))
     return problems
+
+
+FRAGMENT_LABELS_FILE = "fragment_labels_applied.csv"
+
+
+def load_fragment_labels(folder):
+    """
+    The label of each fragment given without a box (see the module's docstring), None when the sidecar has none.
+    Returns chunk, fragment, first_frame, last_frame, local_identity, priority, margin, reason, batch, kind, author, t
+    """
+    path = validator_db(folder)
+    if not os.path.exists(path):
+        return None
+    with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as conn:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"fragment_labels", "fragment_batches"} <= tables:
+            return None
+        rows = pd.read_sql_query(
+            "SELECT l.id, l.batch, l.chunk, l.fragment, l.first_frame, l.last_frame, l.label, l.priority, l.margin, "
+            "l.reason, l.author, l.t, b.kind FROM fragment_labels l JOIN fragment_batches b ON b.id = l.batch "
+            "WHERE b.undone IS NULL",
+            conn,
+        )
+    if rows.empty:
+        return None
+    rows = rows.sort_values(["chunk", "fragment", "priority", "t", "id"], ascending=[True, True, False, False, False])
+    rows = rows.drop_duplicates(["chunk", "fragment"], keep="first")
+    rows = rows.loc[~rows["label"].isna() & (rows["label"].astype(str) != "")].copy()
+    rows["local_identity"] = pd.to_numeric(rows["label"], errors="coerce")
+    rows = rows.loc[~rows["local_identity"].isna()]
+    rows["local_identity"] = rows["local_identity"].astype(np.int64)
+    return rows[["chunk", "fragment", "first_frame", "last_frame", "local_identity", "priority", "margin",
+                 "reason", "batch", "kind", "author", "t"]].reset_index(drop=True)
+
+
+def select_fragment_labels(labels, identity_tracks, machine_data, number_of_animals, folder=None):
+    """
+    The fragment labels (load_fragment_labels) the integration can use, each as a (chunk, fragment, local_identity)
+    row to add to identity_tracks' fragment identities. A label is left out (`why` in fragment_labels_applied.csv) when
+        * a box a person saved is on the fragment (person),
+        * it is not a local identity 1..N (label),
+        * the fragment is not in the machine data or has rows outside the frames it was labelled with,
+          e.g. split by a NEW-FRAGMENT tag since (changed),
+        * a person gave the same local identity to another fragment of the chunk at the same time (person_overlap),
+        * another fragment label gives the same local identity at the same time, one of higher priority or later
+          kept (overlap).
+    """
+    columns = ["chunk", "fragment", "local_identity"]
+    labels = labels.copy()
+    labels["why"] = ""
+    labels.loc[(labels["local_identity"] < 1) | (labels["local_identity"] > number_of_animals), "why"] = "label"
+
+    person = identity_tracks[["chunk", "fragment", "local_identity"]].drop_duplicates()
+    person_keys = set(zip(person["chunk"].astype(np.int64), person["fragment"].astype(np.int64)))
+    keys = list(zip(labels["chunk"].astype(np.int64), labels["fragment"].astype(np.int64)))
+    labels.loc[[(k in person_keys) and not w for k, w in zip(keys, labels["why"])], "why"] = "person"
+
+    machine = machine_data.loc[~machine_data["fragment"].isna(), ["chunk", "fragment", "frame_number"]]
+    spans = machine.groupby(["chunk", "fragment"])["frame_number"].agg(["min", "max"]).reset_index()
+    spans["chunk"] = spans["chunk"].astype(np.int64)
+    spans["fragment"] = spans["fragment"].astype(np.int64)
+    labels = labels.merge(spans, on=["chunk", "fragment"], how="left")
+    changed = labels["min"].isna() | (labels["min"] < labels["first_frame"]) | (labels["max"] > labels["last_frame"])
+    labels.loc[changed & (labels["why"] == ""), "why"] = "changed"
+
+    # spans of the fragments a person labelled: machine span, else the frames of the boxes (fragments made by tags)
+    person_frames = identity_tracks.groupby(["chunk", "fragment", "local_identity"])["frame_number"].agg(["min", "max"]).reset_index()
+    person_frames["chunk"] = person_frames["chunk"].astype(np.int64)
+    person_frames["fragment"] = person_frames["fragment"].astype(np.int64)
+    person_spans = person_frames.merge(spans, on=["chunk", "fragment"], how="left", suffixes=("_box", ""))
+    person_spans["min"] = person_spans["min"].fillna(person_spans["min_box"])
+    person_spans["max"] = person_spans["max"].fillna(person_spans["max_box"])
+    by_lid = {}
+    for row in person_spans.itertuples(index=False):
+        by_lid.setdefault((int(row.chunk), int(row.local_identity)), []).append((row.min, row.max))
+    for i, row in labels.iterrows():
+        if row["why"]:
+            continue
+        for first, last in by_lid.get((int(row["chunk"]), int(row["local_identity"])), []):
+            if first <= row["max"] and row["min"] <= last:
+                labels.at[i, "why"] = "person_overlap"
+                break
+
+    # two fragment labels with the same local identity at the same time: the higher priority, then the later
+    usable = labels.loc[labels["why"] == ""].sort_values(["priority", "t"], ascending=[False, False])
+    taken = {}
+    for i, row in usable.iterrows():
+        spans_here = taken.setdefault((int(row["chunk"]), int(row["local_identity"])), [])
+        if any(first <= row["max"] and row["min"] <= last for first, last in spans_here):
+            labels.at[i, "why"] = "overlap"
+        else:
+            spans_here.append((row["min"], row["max"]))
+
+    used = labels.loc[labels["why"] == ""]
+    print(f"Fragment labels without a box: {len(used)} of {len(labels)} used"
+          + "".join(f", {n} left out ({why})" for why, n in labels.loc[labels["why"] != "", "why"].value_counts().items()))
+    if folder is not None:
+        labels.rename(columns={"min": "machine_first", "max": "machine_last"}).to_csv(
+            os.path.join(folder, FRAGMENT_LABELS_FILE), index=False)
+    out = used[columns].copy()
+    out["chunk"] = out["chunk"].astype(identity_tracks["chunk"].dtype)
+    out["fragment"] = out["fragment"].astype(identity_tracks["fragment"].dtype)
+    return out

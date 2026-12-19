@@ -29,10 +29,13 @@ from flyhostel.data.human_validation.cvat.cvat_integration import (
     get_task_mtime
 )
 from flyhostel.data.human_validation.cvat.cross_machine_human import cross_machine_human
-from flyhostel.data.human_validation.cvat.validator_annotations import load_validator_annotations, validator_mtime, validator_problem_report
+from flyhostel.data.human_validation.cvat.validator_annotations import (
+    load_validator_annotations, validator_mtime, validator_problem_report, load_fragment_labels, select_fragment_labels,
+)
 from flyhostel.data.human_validation.cvat.utils import load_machine_data, get_dbfile, assign_in_frame_indices
 from flyhostel.data.human_validation.cvat.fragments import make_identity_singletons, make_identity_tracks
 from flyhostel.data.human_validation.cvat.identity import annotate_identity
+from flyhostel.data.human_validation.cvat.gap_fill import fill_short_gaps
 from flyhostel.data.human_validation.cvat.sqlite3 import write_validated_identity, write_validated_roi0, write_validated_concatenation
 from flyhostel.data.human_validation.cvat.report import make_report, jump_report, cvat_problem_report
 from flyhostel.data.human_validation.cvat.validation_csv import apply_validation_csv_file
@@ -270,8 +273,20 @@ def integrate_data(
     # Propagate human-made identities through the fragment structure found by the machine 
     logger.debug("Propagate human-made identities through the fragment structure")
     identity_tracks.to_csv("identity_tracks.csv")
+    fragment_identities=identity_tracks[["chunk", "fragment", "local_identity"]].drop_duplicates()
+    # labels the validator gave whole fragments (swap completion, solver, decisions): below any box a person saved
+    if kwargs.get("source", "cvat")=="validator":
+        fragment_labels=load_fragment_labels(kwargs["folder"])
+        if fragment_labels is not None:
+            fragment_identities=pd.concat([
+                fragment_identities,
+                select_fragment_labels(
+                    fragment_labels, identity_tracks, machine_data, get_number_of_animals(experiment),
+                    folder=kwargs["folder"],
+                ),
+            ], axis=0, ignore_index=True)
     machine_data_with_identity_annotations=machine_data.drop(["validated", "local_identity"], axis=1).merge(
-        identity_tracks[["chunk", "fragment", "local_identity"]].drop_duplicates(),
+        fragment_identities,
         on=["chunk", "fragment"],
         how="inner"
     )
@@ -635,6 +650,10 @@ def integrate_human_annotations(
                 
     except Exception as error:
         raise error
+
+    # 1-3 frame gaps of a fly between two of its rows: interpolated (validated=3), counted, not problems
+    stage("Filling short identity gaps")
+    out, _ = fill_short_gaps(out, number_of_animals, chunksize, folder=folder)
 
     # Save result!
     stage("Writing integrated table")
