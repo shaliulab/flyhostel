@@ -10,6 +10,11 @@ and check-human-annotations, which runs them read-only on the tables of any expe
    fewer than number_of_animals flies have a row, grouped into stretches of consecutive frames, with their ZT.
 
 The summary is printed and saved in the folder of the tables (CHECKS_FILES), overwritten on every run.
+
+integrate-human-annotations also keeps its result in CACHE_DIR next to the tables (remember), with the size and
+mtime of the feathers it wrote and of the dbfile: save-human-annotations, which checks the same feathers again
+right after, reuses it (recall) instead of running the checks again (~35 s on an 18X night) when nothing differs,
+and runs them otherwise (a file changed or missing, other frames, an old or unreadable record).
 """
 import json
 import logging
@@ -29,6 +34,12 @@ CHECKS_FILES = {
     "conflicts": "fragment_identity_conflicts.csv",
     "missing": "missing_flies.csv",
 }
+# integrate-human-annotations' result, reused by save-human-annotations (remember / recall)
+CACHE_DIR = "integration_checks_cache"
+# bump when run_checks gives other results for the same tables
+CACHE_VERSION = 1
+# the tables the integration writes (the record holds their size and mtime)
+TABLE_NAMES = ("IDENTITY_VAL", "ROI_0_VAL", "CONCATENATION_VAL")
 # stretches / fragments listed in the printed summary (all of them are in the csv files)
 MAX_LISTED = 20
 # frames of a conflicting identity listed one by one up to this many, as a range after
@@ -347,3 +358,115 @@ def read_db_tables(dbfile, first_frame=None, last_frame=None):
         identity = pd.read_sql(f"SELECT {columns} FROM IDENTITY_VAL{where}", conn, params=params)
         roi0 = pd.read_sql(f"SELECT frame_number, in_frame_index, fragment FROM ROI_0_VAL{where}", conn, params=params)
     return identity, roi0
+
+
+# --- integrate's result reused by save-human-annotations ------------------------------------------------
+
+
+def _file_stamp(path):
+    stat = os.stat(path)
+    return [int(stat.st_size), int(stat.st_mtime_ns)]
+
+
+def source_stamp(folder, dbfile=None):
+    """[size, mtime_ns] of the feathers of TABLE_NAMES in folder and of the dbfile (read for the ZT).
+    None when a file is missing"""
+    paths = {name: os.path.join(folder, f"{name}.feather") for name in TABLE_NAMES}
+    if dbfile is not None:
+        paths["dbfile"] = dbfile
+    try:
+        return {name: _file_stamp(path) for name, path in paths.items()}
+    except OSError:
+        return None
+
+
+def _table_key(df, columns):
+    """What run_checks reads of a table: rows, first / last frame and the dtypes of its columns"""
+    frames = df["frame_number"]
+    return {
+        "rows": int(len(df)),
+        "first": None if df.empty else int(frames.min()),
+        "last": None if df.empty else int(frames.max()),
+        "dtypes": {column: str(df[column].dtype) for column in columns if column in df.columns},
+    }
+
+
+def checks_key(identity, roi0, number_of_animals, chunksize):
+    """Everything besides the files that decides run_checks' result. With the same feathers (source_stamp),
+    the rows checked are those of [first, last] of each table, so rows + first + last say which they are"""
+    return {
+        "version": CACHE_VERSION,
+        "number_of_animals": int(number_of_animals),
+        "chunksize": int(chunksize),
+        "identity": _table_key(identity, ["frame_number", "in_frame_index", "local_identity", "identity"]),
+        "roi0": _table_key(roi0, ["frame_number", "in_frame_index", "fragment"]),
+    }
+
+
+def _cache_paths(folder):
+    cache = os.path.join(folder, CACHE_DIR)
+    return cache, {name: os.path.join(cache, name) for name in ("record.json", "conflicts.feather", "missing.feather")}
+
+
+def forget(folder):
+    """Remove the record: nothing will be reused until remember writes one again"""
+    _, paths = _cache_paths(folder)
+    try:
+        os.remove(paths["record.json"])
+    except FileNotFoundError:
+        pass
+
+
+def remember(result, folder, stamp, key):
+    """Keep result (of run_checks on the tables whose files have stamp, key: checks_key) for recall.
+    The record is written last (temporary file + os.replace): a record that is there is complete"""
+    forget(folder)
+    if stamp is None:
+        return False
+    cache, paths = _cache_paths(folder)
+    try:
+        os.makedirs(cache, exist_ok=True)
+        result["conflicts"].reset_index(drop=True).to_feather(paths["conflicts.feather"])
+        result["missing"].reset_index(drop=True).to_feather(paths["missing.feather"])
+        record = {
+            "stamp": stamp, "key": key,
+            "first_frame": result["first_frame"], "last_frame": result["last_frame"],
+            "outputs": {name: _file_stamp(paths[name]) for name in ("conflicts.feather", "missing.feather")},
+        }
+        temporary = paths["record.json"] + ".tmp"
+        with open(temporary, "w") as handle:
+            json.dump(record, handle, indent=1)
+        os.replace(temporary, paths["record.json"])
+        return True
+    except Exception as error:      # never fail an integration for its cache
+        logger.warning("Could not keep the integration checks for save-human-annotations: %s", error)
+        forget(folder)
+        return False
+
+
+def recall(folder, stamp, key, label=""):
+    """run_checks' result kept by remember, when it was made from the same files (stamp) and tables (key);
+    with this label. None otherwise (also when anything of the record cannot be read)"""
+    if stamp is None:
+        return None
+    _, paths = _cache_paths(folder)
+    try:
+        with open(paths["record.json"]) as handle:
+            record = json.load(handle)
+        if record.get("stamp") != stamp or record.get("key") != key:
+            return None
+        if any(_file_stamp(paths[name]) != value for name, value in record["outputs"].items()):
+            return None
+        conflicts = pd.read_feather(paths["conflicts.feather"])
+        missing = pd.read_feather(paths["missing.feather"])
+    except Exception as error:
+        if not isinstance(error, FileNotFoundError):
+            logger.warning("Integration checks kept by the integration not readable, running them again: %s", error)
+        return None
+    result = {
+        "ok": conflicts.empty, "label": label, "number_of_animals": key["number_of_animals"],
+        "first_frame": record["first_frame"], "last_frame": record["last_frame"],
+        "conflicts": conflicts, "missing": missing,
+    }
+    result["summary"] = format_summary(result)
+    return result

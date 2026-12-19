@@ -696,6 +696,8 @@ def integrate_human_annotations(
     df_concatenation=df_concatenation.groupby(["chunk", "identity", "local_identity"]).first().reset_index()[["chunk", "identity", "local_identity"]]
 
     stage("Writing validated tables (feathers)")
+    # the checks below are kept for save-human-annotations only when made from the feathers written now
+    integration_checks.forget(folder)
     for name, df in [("IDENTITY_VAL", df_identity), ("ROI_0_VAL", df_roi0), ("CONCATENATION_VAL", df_concatenation)]:
         path=os.path.join(folder, f"{name}.feather")
         logger.debug("Saving --> %s", path)
@@ -704,11 +706,19 @@ def integrate_human_annotations(
     # one identity per fragment (save-human-annotations refuses to write the tables if it fails)
     # and every fly in every frame (warning)
     stage("Writing checks")
+    dbfile=get_dbfile(get_basedir(experiment))
+    stamp=integration_checks.source_stamp(folder, dbfile)
     checks=integration_checks.run_checks(
         df_identity, df_roi0, number_of_animals, chunksize,
-        dbfile=get_dbfile(get_basedir(experiment)), label="integrate-human-annotations",
+        dbfile=dbfile, label="integrate-human-annotations",
     )
     integration_checks.report(checks, folder)
+    # save-human-annotations reuses them while the feathers and the dbfile stay as they are now
+    if stamp is not None and stamp==integration_checks.source_stamp(folder, dbfile):
+        integration_checks.remember(
+            checks, folder, stamp,
+            integration_checks.checks_key(df_identity, df_roi0, number_of_animals, chunksize),
+        )
     if not checks["ok"]:
         logger.error("The integrated tables have fragments with more than one local identity: "
                      "save-human-annotations will refuse to write them (see %s)",
@@ -736,6 +746,8 @@ def save_human_annotations(experiment, folder, first_frame_number=None, last_fra
     dbfile=get_dbfile(basedir)
 
 
+    # integrate-human-annotations' checks are reused when these files are as it left them
+    stamp=integration_checks.source_stamp(folder, dbfile)
     dfs={}
     for name in ["IDENTITY_VAL", "ROI_0_VAL", "CONCATENATION_VAL"]:
         dfs[name]=pd.read_feather(
@@ -750,10 +762,19 @@ def save_human_annotations(experiment, folder, first_frame_number=None, last_fra
                 (dfs[name]["frame_number"]>=first_frame_number) & (dfs[name]["frame_number"]<=last_frame_number)
             ]
 
-    checks=integration_checks.run_checks(
-        dfs["IDENTITY_VAL"], dfs["ROI_0_VAL"], get_number_of_animals(experiment), get_chunksize(experiment),
-        dbfile=dbfile, label="save-human-annotations",
-    )
+    number_of_animals=get_number_of_animals(experiment)
+    chunksize=get_chunksize(experiment)
+    key=integration_checks.checks_key(dfs["IDENTITY_VAL"], dfs["ROI_0_VAL"], number_of_animals, chunksize)
+    checks=None
+    if stamp is not None and stamp==integration_checks.source_stamp(folder, dbfile):
+        checks=integration_checks.recall(folder, stamp, key, label="save-human-annotations")
+    if checks is None:
+        checks=integration_checks.run_checks(
+            dfs["IDENTITY_VAL"], dfs["ROI_0_VAL"], number_of_animals, chunksize,
+            dbfile=dbfile, label="save-human-annotations",
+        )
+    else:
+        logger.info("Integration checks: those of integrate-human-annotations on the same feathers")
     integration_checks.report(checks, folder)
     integration_checks.raise_if_conflicts(checks, allow=allow_fragment_identity_conflicts)
     stage("Writing validated tables to the database")
