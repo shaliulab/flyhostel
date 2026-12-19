@@ -167,7 +167,11 @@ def load_data(
     if ~np.isinf(last_frame_number):
         where_statement+=f" AND frame_number < {last_frame_number}"
 
-    identity_machine, roi_0_machine=load_machine_data(basedir, where=where_statement)
+    if ~np.isinf(last_frame_number):
+        # same rows, read in parallel
+        identity_machine, roi_0_machine=load_machine_data(basedir, first_frame_number=first_frame_number, last_frame_number=last_frame_number)
+    else:
+        identity_machine, roi_0_machine=load_machine_data(basedir, where=where_statement)
     identity_annotations, roi0_annotations, roi_0_machine, _=cross_machine_human(
         basedir, identity_machine, roi_0_machine,
         annotations_df,
@@ -447,6 +451,22 @@ def manual_validations(experiment, updated_data, machine_data, first_frame_numbe
     return new_data
 
 
+def local_identity_as_int(local_identity):
+    """
+    Same as [np.nan if np.isnan(x) else int(x) for x in local_identity] (int64, or float64 if any is missing),
+    without a loop in Python
+    """
+    if local_identity.shape[0]==0 or local_identity.dtype.kind not in "iuf":
+        return [np.nan if np.isnan(x) else int(x) for x in local_identity]
+    values=local_identity.values
+    if local_identity.dtype.kind=="f":
+        missing=np.isnan(values)
+        if missing.any():
+            # int(x) truncates towards 0, as np.trunc
+            return np.where(missing, np.nan, np.trunc(values)).astype(np.float64)
+    return values.astype(np.int64)
+
+
 def read_annotated_table(path, first_frame_number, last_frame_number, chunksize):
     if os.path.exists(path):
         annotated_table=pd.read_csv(path)
@@ -567,7 +587,7 @@ def integrate_human_annotations(
         
         new_data.reset_index(drop=True).to_feather(out_file)
 
-        new_data["local_identity"]=[np.nan if np.isnan(x) else int(x) for x in new_data["local_identity"]]
+        new_data["local_identity"]=local_identity_as_int(new_data["local_identity"])
         new_data["is_a_crossing"]=new_data["is_a_crossing"].astype(bool)
 
         new_data = new_data.loc[~new_data["local_identity"].isna()]

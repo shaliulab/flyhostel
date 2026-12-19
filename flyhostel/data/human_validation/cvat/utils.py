@@ -57,18 +57,64 @@ def assign_in_frame_indices_old(data, number_of_animals, experiment=None):
 def assign_in_frame_indices(data, number_of_animals, experiment=None):
     """
     Populate in_frame_index column so that no nan values are left
+
+    In the frames where an in_frame_index is missing or repeated, the rows of the frame get 0, 1, 2 ... in their order.
+    Returns the data sorted by frame_number (and local_identity)
     """
     if experiment is None:
         chunksize=None
     else:
         chunksize=get_chunksize(experiment)
 
-    data_orig = data.copy()
-
     data.reset_index(drop=True, inplace=True)
     if "in_frame_index" not in data.columns:
         data["in_frame_index"]=np.nan
 
+    sorting_columns=["frame_number"]
+    if "local_identity" in data.columns:
+        sorting_columns+=["local_identity"]
+
+    if len(sorting_columns)==1:
+        # sort_values on one column is not stable: keep the order in which the rows reach it
+        return _assign_in_frame_indices_loop(data, chunksize, sorting_columns)
+
+    missing=data["in_frame_index"].isna().values
+    # frames where an in_frame_index appears more than once (value_counts skips missing in_frame_index,
+    # but those frames are selected anyway)
+    duplicated=data.duplicated(["frame_number", "in_frame_index"], keep=False).values & ~missing
+    flagged=data["frame_number"].isin(data["frame_number"].values[missing | duplicated]).values
+
+    if flagged.any():
+        rows_to_annotate=data.loc[flagged].copy()
+        rows_to_annotate["in_frame_index"]=rows_to_annotate.groupby("frame_number", sort=False).cumcount().values.astype(np.int64)
+        # the rows of each frame stay together and in their order: the multi-column sort below is stable,
+        # so the frames can come in any order (before, one frame at a time in the order of a set)
+        data=pd.concat([data.loc[~flagged], rows_to_annotate], axis=0)
+    else:
+        data=pd.concat([data], axis=0)
+
+    data.sort_values(sorting_columns, inplace=True)
+    data.reset_index(drop=True, inplace=True)
+    _raise_if_repeated_in_frame_index(data, chunksize)
+    return data
+
+
+def _raise_if_repeated_in_frame_index(data, chunksize):
+    if not data.duplicated(["frame_number", "in_frame_index"]).any():
+        return
+    counts=data.groupby(["frame_number", "in_frame_index"]).size().reset_index(name="count")
+    mistakes=counts.loc[counts["count"]>1].groupby("frame_number").first().reset_index()
+    if mistakes.shape[0]>0:
+        assert chunksize is not None
+        mistakes["chunk"]=mistakes["frame_number"]//chunksize
+        print(mistakes)
+        raise ValueError(f"""
+        Mistakes: {mistakes}
+        """)
+
+
+def _assign_in_frame_indices_loop(data, chunksize, sorting_columns):
+    """assign_in_frame_indices as it was, one frame at a time (the order of the frames matters when sorting on one column)"""
     fn_missing_index=data.loc[data["in_frame_index"].isna(), "frame_number"].drop_duplicates().values.tolist()
     counts=data.value_counts(["frame_number", "in_frame_index"])
     fn_duplicated_index=counts[counts>1].index.get_level_values("frame_number").values.tolist()
@@ -84,23 +130,9 @@ def assign_in_frame_indices(data, number_of_animals, experiment=None):
         new_rows.append(one_frame_data)
 
     data=pd.concat([data_ok] + new_rows, axis=0)
-
-    sorting_columns=["frame_number"]
-    if "local_identity" in data.columns:
-        sorting_columns+=["local_identity"]
     data.sort_values(sorting_columns, inplace=True)
     data.reset_index(drop=True, inplace=True)
-
-    counts=data.groupby(["frame_number", "in_frame_index"]).size().reset_index(name="count")
-    mistakes=counts.loc[counts["count"]>1].groupby("frame_number").first().reset_index()
-    if mistakes.shape[0]>0:
-        assert chunksize is not None
-        mistakes["chunk"]=mistakes["frame_number"]//chunksize
-        print(mistakes)
-        raise ValueError(f"""
-        Mistakes: {mistakes}
-        """)
-
+    _raise_if_repeated_in_frame_index(data, chunksize)
     return data
 
 def load_original_resolution(basedir):
@@ -125,8 +157,102 @@ def load_tracking_data(basedir, frame_numbers):
     tracking_data=roi0.drop("id", axis=1).merge(ident.drop("id", axis=1), on=["frame_number", "in_frame_index"])
     return tracking_data
 
-def load_machine_data(basedir, where=""):
+LOAD_N_JOBS = min(8, os.cpu_count() or 1)
+
+
+def _read_table_part(task):
+    """Rows of one frame interval [first, last) of a table, as pd.read_sql_query gives them"""
+    dbfile, table, first, last = task
+    with sqlite3.connect(f"file:{dbfile}?mode=ro", uri=True) as conn:
+        cursor=conn.execute(f"SELECT * FROM {table} WHERE frame_number >= ? AND frame_number < ?;", (first, last))
+        columns=[col[0] for col in cursor.description]
+        rows=cursor.fetchall()
+    # same as pd.read_sql_query (pandas.io.sql._wrap_result)
+    return pd.DataFrame.from_records(rows, columns=columns, coerce_float=True)
+
+
+def _uses_frame_number_index(conn, table, first, last):
+    """
+    The query of the whole interval walks an index on frame_number, so its rows come by frame_number
+    (and by rowid within a frame): reading consecutive intervals and concatenating them gives the same rows in the same order
+    """
+    plan=conn.execute(
+        f"EXPLAIN QUERY PLAN SELECT * FROM {table} WHERE frame_number >= ? AND frame_number < ?;", (first, last)
+    ).fetchall()
+    details=" ".join(str(row[-1]) for row in plan)
+    if "USING INDEX" not in details or "frame_number" not in details or len(plan)!=1:
+        return False
+    index=details.split("USING INDEX ")[1].split(" ")[0]
+    columns=[row[2] for row in conn.execute(f"PRAGMA index_info({index});")]
+    return len(columns)>0 and columns[0]=="frame_number"
+
+
+def _concat_parts(parts):
+    """
+    pd.concat of the parts, or None when the result could differ from reading the whole interval at once
+    (pandas infers each column's dtype from the values: a part can infer object or int where the whole would infer float)
+    """
+    parts=[part for part in parts if part.shape[0]>0]
+    if not parts:
+        return None
+    for column in parts[0].columns:
+        dtypes={part[column].dtype for part in parts}
+        if len(dtypes)==1:
+            continue
+        # int64 and float64 (a part with NULLs) concatenate to float64, which the whole interval gives too
+        if dtypes=={np.dtype("int64"), np.dtype("float64")}:
+            continue
+        return None
+    return pd.concat(parts, axis=0, ignore_index=True)
+
+
+def read_table_by_frames(dbfile, table, first_frame_number, last_frame_number, n_jobs=None):
+    """
+    SELECT * FROM table WHERE frame_number >= first_frame_number AND frame_number < last_frame_number,
+    as pd.read_sql_query returns it (same rows, order, columns, dtypes and values), read in n_jobs processes
+    (each reads a range of frames). Falls back to one pd.read_sql_query when that cannot be guaranteed.
+    """
+    if n_jobs is None:
+        n_jobs=int(os.environ.get("INTEGRATE_LOAD_N_JOBS", LOAD_N_JOBS))
+
+    query=f"SELECT * FROM {table} WHERE frame_number >= {first_frame_number} AND frame_number < {last_frame_number};"
+
+    with sqlite3.connect(dbfile) as conn:
+        parallel=n_jobs>1 and _uses_frame_number_index(conn, table, first_frame_number, last_frame_number)
+        if parallel:
+            lo, hi=conn.execute(
+                f"SELECT MIN(frame_number), MAX(frame_number) FROM {table} WHERE frame_number >= ? AND frame_number < ?;",
+                (first_frame_number, last_frame_number)
+            ).fetchone()
+            parallel=lo is not None and hi > lo
+
+    if parallel:
+        bounds=np.unique(np.linspace(lo, hi+1, n_jobs+1).astype(np.int64))
+        tasks=[(dbfile, table, int(a), int(b)) for a, b in zip(bounds[:-1], bounds[1:])]
+        import multiprocessing
+        with multiprocessing.get_context("fork").Pool(len(tasks)) as pool:
+            parts=pool.map(_read_table_part, tasks)
+        data=_concat_parts(parts)
+        if data is not None:
+            return data
+        logger.debug("%s: the parts infer different dtypes, reading it in one query", table)
+
+    with sqlite3.connect(dbfile) as conn:
+        return pd.read_sql_query(sql=query, con=conn)
+
+
+def load_machine_data(basedir, where="", first_frame_number=None, last_frame_number=None):
+    """
+    ROI_0 and IDENTITY rows of the frames selected by where,
+    or (faster, read in parallel) of the frames first_frame_number <= frame_number < last_frame_number
+    """
     dbfile=get_dbfile(basedir)
+    if first_frame_number is not None and last_frame_number is not None and np.isfinite(last_frame_number):
+        roi_0_table=read_table_by_frames(dbfile, "ROI_0", int(first_frame_number), int(last_frame_number))
+        identity_table=read_table_by_frames(dbfile, "IDENTITY", int(first_frame_number), int(last_frame_number))
+        roi_0_table.loc[roi_0_table["class_name"].isna(), "class_name"] = "undefined"
+        return identity_table, roi_0_table
+
     with sqlite3.connect(dbfile) as conn:
         cmd=f"SELECT * FROM ROI_0 {where};"
         logger.debug(cmd)

@@ -207,8 +207,10 @@ def jump_report(out, folder, number_of_animals, chunksize, pixels_per_mm, images
 
 
     dist_df=[]
+    # only the columns used below: each fly's rows are copied from it, not from the whole table
+    out_columns=out[["identity", "x", "y", "local_identity", "frame_number"]]
     for identity in range(1, number_of_animals+1):
-        out_fly=out.loc[out["identity"]==identity]
+        out_fly=out_columns.loc[out_columns["identity"]==identity]
         
         # x and y are in pixels
         distance=np.sqrt((np.diff(out_fly[["x","y"]], axis=0)**2).sum(axis=1))

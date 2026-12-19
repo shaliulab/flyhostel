@@ -38,7 +38,17 @@ def overlap_fraction(contour1, contour2):
     intersection = cv2.bitwise_and(self_mask, other_mask)
     return round(intersection.sum() / self_area, 3)
 
-def select_by_contour(contour, candidates, debug=False, frame=None):
+def contour_boxes(contours):
+    """(n, 4) array of the x_min, y_min, x_max, y_max of the points of each contour"""
+    if len(contours) == 0:
+        return np.zeros((0, 4))
+    return np.array([
+        np.concatenate([points.min(axis=0), points.max(axis=0)])
+        for points in (np.asarray(c).reshape(-1, 2) for c in contours)
+    ])
+
+
+def select_by_contour(contour, candidates, debug=False, frame=None, candidate_boxes=None):
     """
     Select one of several machine-made squares around each centroid (candidates) based on a human-made contour annotation (contour)
     
@@ -54,7 +64,19 @@ def select_by_contour(contour, candidates, debug=False, frame=None):
     if the annotation does not overlap with any square, it is a 'de novo' annotation
     if the annotation fully contains 2 or more squares, the two squares are probably a failed NMS (Non Maximal Supression) artifact
     """
-    scores=[]
+    if candidate_boxes is not None and not debug:
+        # overlap_fraction is 0.0 for candidates whose bounding box does not touch the contour's:
+        # computed here for all candidates at once, overlap_fraction only runs on the others
+        points = contour.reshape(-1, 2)
+        lo1, hi1 = points.min(axis=0), points.max(axis=0)
+        touching = ~((hi1 < candidate_boxes[:, :2]).any(axis=1) | (candidate_boxes[:, 2:] < lo1).any(axis=1))
+        scores = [
+            overlap_fraction(contour, candidate) if touch else 0.0
+            for candidate, touch in zip(candidates, touching)
+        ]
+        candidates = []
+    else:
+        scores=[]
     for candidate in candidates:
         if debug:
             mask=cv2.drawContours(

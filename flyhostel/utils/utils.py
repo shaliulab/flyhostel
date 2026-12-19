@@ -1142,6 +1142,9 @@ def prepare_batches(data, batch_size, n_jobs):
 def safe_cudf(df, col_types=None):
     # Check each column's actual value types (not just dtype)
     for col in df.columns:
+        if isinstance(df[col].dtype, np.dtype) and df[col].dtype.kind in "biufc":
+            # numeric numpy dtypes hold one type of value: they cannot mix types
+            continue
         types = df[col].map(type).unique()
         if len(types) > 1:
             print(f"\nColumn '{col}' has mixed types: {types}")

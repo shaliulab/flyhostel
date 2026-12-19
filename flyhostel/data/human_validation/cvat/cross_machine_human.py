@@ -24,6 +24,7 @@ from idtrackerai_validator_server.backend import (
     process_frame,
 )
 from flyhostel.data.human_validation.cvat.contour_utils import (
+    contour_boxes,
     get_contour_list_from_yolo_centroids,
     select_by_contour,
 )
@@ -326,13 +327,13 @@ def _read_frame_candidates(cap, frame_number, df, config, cap_state):
 
 
 def _resolve_index_and_fragment(df, human_contour, candidates, used_indices,
-                                annot_idx, last_machine_id, frame_number, frame):
+                                annot_idx, last_machine_id, frame_number, frame, candidate_boxes=None):
     """
     Match the human contour to a machine candidate. Returns
     (in_frame_index, fragment, n_matches). When no machine match is found,
     allocate a fresh in_frame_index past last_machine_id.
     """
-    match_idx, n = select_by_contour(human_contour, candidates, debug=False, frame=frame)
+    match_idx, n = select_by_contour(human_contour, candidates, debug=False, frame=frame, candidate_boxes=candidate_boxes)
     if match_idx is not None:
         parsed = parse_overlapping_annotation(
             df, match_idx, used_indices, next_idx=annot_idx + last_machine_id,
@@ -365,7 +366,7 @@ def _log_winner_count(n, frame_number, local_identity):
 
 def _process_single_annotation(rec, annotation, annot_idx, df, frame, candidates,
                                used_indices, last_machine_id, frame_number,
-                               annotated_contours, state):
+                               annotated_contours, state, candidate_boxes=None):
     """Cross one human annotation row with the machine candidates in this frame."""
     # rec is a numpy record with the fields in _ANNOT_COLS; field access is
     # ~ns vs ~µs for pandas .iloc. We still need `annotation` for the
@@ -376,6 +377,7 @@ def _process_single_annotation(rec, annotation, annot_idx, df, frame, candidates
     in_frame_index, fragment, n = _resolve_index_and_fragment(
         df, human_contour, candidates, used_indices,
         annot_idx, last_machine_id, frame_number, frame,
+        candidate_boxes=candidate_boxes,
     )
 
     if fragment is None and DEBUG and not np.isnan(local_identity):
@@ -470,7 +472,7 @@ def _walk_frames_pickable(basedir, machine_data, annotations_df, annotated_conto
         return state
 
     import multiprocessing
-    from concurrent.futures import ProcessPoolExecutor
+    from concurrent.futures import ProcessPoolExecutor, as_completed
 
     annotation_chunk = annotations_df["frame_number"] // get_chunksize(dbfile=get_dbfile(basedir))
     machine_by_chunk = dict(tuple(machine_data.groupby("chunk")))
@@ -486,14 +488,21 @@ def _walk_frames_pickable(basedir, machine_data, annotations_df, annotated_conto
     n_jobs = min(n_jobs, len(chunks))
     logger.info("Walking %s chunks with %s processes", len(chunks), n_jobs)
     pb = tqdm(total=machine_data["frame_number"].nunique(), desc=f"Crossing human annotations and machine data ({n_jobs} processes)")
-    states = []
+    # the chunks with most annotated frames first: a chunk with many (often the last ones) started last
+    # kept one process busy long after the others were done. The states are still merged in chunk order
+    frames_per_chunk = machine_data.groupby("chunk")["frame_number"].nunique()
+    order = sorted(range(len(chunks)), key=lambda i: -frames_per_chunk[chunks[i]])
+    all_tasks = list(tasks())
+    states = [None] * len(chunks)
     # fork: the workers inherit the imports; they only read video and draw contours (no GPU)
     with ProcessPoolExecutor(
         max_workers=n_jobs, mp_context=multiprocessing.get_context("fork"),
         initializer=_init_worker, initargs=(basedir, config, last_machine_id),
     ) as executor:
-        for state, n_frames in executor.map(_walk_chunk, tasks()):
-            states.append(state)
+        futures = {executor.submit(_walk_chunk, all_tasks[i]): i for i in order}
+        for future in as_completed(futures):
+            state, n_frames = future.result()
+            states[futures[future]] = state
             pb.update(n_frames)
     pb.close()
     return _merge_states(states)
@@ -545,13 +554,15 @@ def _walk_frames(cap, machine_data, annotations_df, annotated_contours,
         # Extract the per-annotation fields as a numpy record array once;
         # field access on `rec` inside the loop is ~ns vs ~µs for .iloc.
         annot_records = annotation[_ANNOT_COLS].to_records(index=False)
+        # bounding boxes of the candidates, shared by all annotations of the frame
+        candidate_boxes = contour_boxes(candidates)
 
         used_indices = []
         for annot_idx, rec in enumerate(annot_records):
             _process_single_annotation(
                 rec, annotation, annot_idx, df, frame, candidates,
                 used_indices, last_machine_id, frame_number,
-                annotated_contours, state,
+                annotated_contours, state, candidate_boxes=candidate_boxes,
             )
         pb.update(1)
 
