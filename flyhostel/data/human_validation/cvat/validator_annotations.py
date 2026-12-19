@@ -195,6 +195,7 @@ def validator_problem_report(out, folder, number_of_animals, pixels_per_mm, max_
 
 
 FRAGMENT_LABELS_FILE = "fragment_labels_applied.csv"
+SHORT_FRAGMENT = 3         # rows: fragment labels of fragments this short are not used
 
 
 def load_fragment_labels(folder):
@@ -235,6 +236,7 @@ def select_fragment_labels(labels, identity_tracks, machine_data, number_of_anim
         * it is not a local identity 1..N (label),
         * the fragment is not in the machine data or has rows outside the frames it was labelled with,
           e.g. split by a NEW-FRAGMENT tag since (changed),
+        * the fragment has SHORT_FRAGMENT rows or fewer (short),
         * a person gave the same local identity to another fragment of the chunk at the same time (person_overlap),
         * another fragment label gives the same local identity at the same time, one of higher priority or later
           kept (overlap).
@@ -250,12 +252,15 @@ def select_fragment_labels(labels, identity_tracks, machine_data, number_of_anim
     labels.loc[[(k in person_keys) and not w for k, w in zip(keys, labels["why"])], "why"] = "person"
 
     machine = machine_data.loc[~machine_data["fragment"].isna(), ["chunk", "fragment", "frame_number"]]
-    spans = machine.groupby(["chunk", "fragment"])["frame_number"].agg(["min", "max"]).reset_index()
+    spans = machine.groupby(["chunk", "fragment"])["frame_number"].agg(["min", "max", "count"]).reset_index()
     spans["chunk"] = spans["chunk"].astype(np.int64)
     spans["fragment"] = spans["fragment"].astype(np.int64)
     labels = labels.merge(spans, on=["chunk", "fragment"], how="left")
     changed = labels["min"].isna() | (labels["min"] < labels["first_frame"]) | (labels["max"] > labels["last_frame"])
     labels.loc[changed & (labels["why"] == ""), "why"] = "changed"
+    # a fragment of a few rows is mostly a second detection of a fly another row holds: its label would put two names
+    # on one fly (FH3 18X: all 10 swap completions of the 2026-12-17 annotations)
+    labels.loc[(labels["count"] <= SHORT_FRAGMENT) & (labels["why"] == ""), "why"] = "short"
 
     # spans of the fragments a person labelled: machine span, else the frames of the boxes (fragments made by tags)
     person_frames = identity_tracks.groupby(["chunk", "fragment", "local_identity"])["frame_number"].agg(["min", "max"]).reset_index()
@@ -289,7 +294,7 @@ def select_fragment_labels(labels, identity_tracks, machine_data, number_of_anim
     print(f"Fragment labels without a box: {len(used)} of {len(labels)} used"
           + "".join(f", {n} left out ({why})" for why, n in labels.loc[labels["why"] != "", "why"].value_counts().items()))
     if folder is not None:
-        labels.rename(columns={"min": "machine_first", "max": "machine_last"}).to_csv(
+        labels.rename(columns={"min": "machine_first", "max": "machine_last", "count": "machine_rows"}).to_csv(
             os.path.join(folder, FRAGMENT_LABELS_FILE), index=False)
     out = used[columns].copy()
     out["chunk"] = out["chunk"].astype(identity_tracks["chunk"].dtype)

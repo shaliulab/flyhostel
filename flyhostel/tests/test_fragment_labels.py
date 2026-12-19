@@ -62,7 +62,7 @@ def test_select(tmp_path):
     machine_data = machine(
         [(f, 1) for f in range(500, 520)] + [(f, 2) for f in range(500, 520)] + [(f, 3) for f in range(520, 530)]
         + [(f, 4) for f in range(500, 540)] + [(f, 5) for f in range(530, 540)] + [(f, 6) for f in range(540, 550)]
-        + [(f, 7) for f in range(545, 550)]
+        + [(f, 7) for f in range(545, 550)] + [(f, 8) for f in range(560, 562)]
     )
     identity_tracks = pd.DataFrame({"frame_number": [505], "chunk": [5], "fragment": [1.0], "local_identity": [1]})
     labels = pd.DataFrame([
@@ -74,9 +74,10 @@ def test_select(tmp_path):
         (5, 5, 530, 539, 9, 1, 1.0),   # no such fly
         (5, 6, 540, 549, 4, 1, 1.0),   # overlaps fragment 7 with the same label, older
         (5, 7, 545, 549, 4, 2, 2.0),
+        (5, 8, 560, 561, 5, 2, 2.0),   # 2 rows: mostly a second detection of another fly
     ], columns=["chunk", "fragment", "first_frame", "last_frame", "local_identity", "priority", "t"])
     used = va.select_fragment_labels(labels, identity_tracks, machine_data, 6, folder=str(tmp_path))
     assert sorted(zip(used["fragment"].astype(int), used["local_identity"])) == [(3, 1), (7, 4)]
     applied = pd.read_csv(tmp_path / va.FRAGMENT_LABELS_FILE)
     assert dict(zip(applied["fragment"], applied["why"].fillna(""))) == {
-        1: "person", 2: "person_overlap", 3: "", 4: "changed", 5: "label", 6: "overlap", 7: ""}
+        1: "person", 2: "person_overlap", 3: "", 4: "changed", 5: "label", 6: "overlap", 7: "", 8: "short"}
