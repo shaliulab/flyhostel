@@ -86,6 +86,54 @@ def test_frame_qc_as_the_loop(number_of_animals, tmp_path, monkeypatch):
     pd.testing.assert_frame_equal(got.reset_index(drop=True), expected.reset_index(drop=True))
 
 
+def random_scene(rng, number_of_animals, chunksize=100):
+    """a scene as auto-annotate-qc gives it to scene_qc: id (local identity), frame_number, centroids, in_frame_index,
+    fragment; flies missing at times, fragments broken once or more, NaN fragments, a chunk boundary in some"""
+    first=int(rng.integers(0, 3*chunksize))
+    length=int(rng.choice([1, 2, 5, 20, 60]))
+    fragments=list(range(number_of_animals))
+    rows=[]
+    breaks=int(rng.choice([0, 0, 1, 1, 2, 4]))
+    break_frames=set(rng.integers(first, first+length, breaks).tolist())
+    for frame_number in range(first, first+length):
+        if frame_number in break_frames:
+            fragments[int(rng.integers(number_of_animals))]+=1000
+        for i in range(number_of_animals):
+            if rng.random() < 0.04:
+                continue
+            fragment=fragments[i] if rng.random() > 0.02 else np.nan
+            lid=i+1 if number_of_animals > 1 else 0
+            if rng.random() < 0.02:
+                lid=int(rng.integers(-2, number_of_animals+1))
+            rows.append((lid, frame_number, rng.random()*500, rng.random()*500, i, fragment))
+    scene=pd.DataFrame(rows, columns=["id", "frame_number", "centroid_x", "centroid_y", "in_frame_index", "fragment"])
+    scene["fragment"]=scene["fragment"].astype(float)
+    return scene
+
+
+def test_scene_qc_as_before():
+    """scene_qc_fast gives scene_qc's dict, written to scene_qc.csv byte for byte"""
+    pytest.importorskip("cupy")
+    from flyhostel.data.human_validation.scene_qc import scene_qc, scene_qc_fast
+    rng=np.random.default_rng(3)
+    expected=[]
+    got=[]
+    for k in range(300):
+        number_of_animals=int(rng.choice([1, 2, 3, 6]))
+        scene=random_scene(rng, number_of_animals)
+        if len(scene)==0:
+            continue
+        expected.append(scene_qc(scene.copy(), number_of_animals, chunksize=100))
+        got.append(scene_qc_fast(scene.copy(), number_of_animals, chunksize=100))
+    assert len(got) > 250
+    assert pd.DataFrame(got).to_csv()==pd.DataFrame(expected).to_csv()
+    # the cases are there
+    table=pd.DataFrame(got)
+    assert table["pass"].any() and (~table["pass"]).any()
+    assert set(table["n_failed_fragments"].dropna()) >= {0, 1, 2}
+    assert (table["between_chunks"]==1).any() and (table["broken"]==1).any()
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # make-identogram + auto-annotate-qc end to end on the synthetic recording, made harder to track
 # ---------------------------------------------------------------------------------------------------------------

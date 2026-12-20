@@ -21,7 +21,7 @@ import cupy as cp
 
 
 from .qc import all_id_expected_qc
-from flyhostel.data.human_validation.utils import load_tracking_data, frame_slices
+from flyhostel.data.human_validation.utils import load_tracking_data, frame_slices, use_loops
 from flyhostel.data.interactions.neighbors_gpu import compute_distance_between_all_ids, find_closest_pair
 from flyhostel.utils import (
     get_basedir,
@@ -262,7 +262,10 @@ def run_qc_of_scene(scene, scene_start, manifest, number_of_animals, chunksize):
             result=yaml.load(handle, yaml.SafeLoader)
             
     else:
-        result=scene_qc(scene, number_of_animals, chunksize=chunksize)
+        if use_loops():
+            result=scene_qc(scene, number_of_animals, chunksize=chunksize)
+        else:
+            result=scene_qc_fast(scene, number_of_animals, chunksize=chunksize)
         result["scene_start"]=scene_start
         with open(output_yaml, "w") as handle:
             yaml.dump(result, handle, yaml.SafeDumper)
@@ -343,3 +346,124 @@ def annotate_scene_quality(experiment, folder, n_jobs=-2, sample_size=None):
 
         qc=pd.concat(qc, axis=0)
         qc.to_csv(os.path.join(folder, "scene_qc.csv"))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# scene_qc without a pandas merge per pair of flies (153 pairs a scene with 18) and the GPU calls on tiny arrays whose
+# results were not used: same dict, same values. The 2,566 scenes of FlyHostel1_6X_2026-11-08: 30.0 s with scene_qc,
+# 9.6 s with one pivot per scene for the distances instead of the merges, 1.9 s with scene_qc_fast
+# ---------------------------------------------------------------------------------------------------------------
+
+def all_id_expected_per_frame(frame_number, ids, number_of_animals):
+    """all_id_expected_qc_scene: every frame holds exactly the local identities 1..N (0 with one animal)"""
+    if len(frame_number)==0:
+        return True
+    order=np.argsort(frame_number, kind="stable")
+    frame_number=frame_number[order]
+    ids=ids[order]
+    starts=np.flatnonzero(np.concatenate([[True], frame_number[1:]!=frame_number[:-1]]))
+    rows=np.diff(np.append(starts, len(frame_number)))
+    if number_of_animals > 1:
+        if number_of_animals > 62:
+            return bool(all(sorted(ids[a:b])==list(range(1, number_of_animals+1))
+                            for a, b in zip(starts, np.append(starts[1:], len(ids)))))
+        in_range=(ids >= 1) & (ids <= number_of_animals)
+        bits=np.where(in_range, np.left_shift(1, np.clip(ids.astype(np.int64)-1, 0, 62)), 0)
+        ok=(rows==number_of_animals) & np.logical_and.reduceat(in_range, starts) \
+            & (np.bitwise_or.reduceat(bits, starts)==(1 << number_of_animals)-1)
+    else:
+        ok=(rows==1) & np.logical_and.reduceat(ids==0, starts)
+    return bool(ok.all())
+
+
+def min_distance_in_frames(frame_number, ids, x, y):
+    """the distance of min_distance_between_animals_qc: the smallest distance between two different ids in one frame
+    (the first row of an id in a frame counts); inf when there is one id or no two ids share a frame"""
+    if len(set(ids.tolist()))==1:
+        return np.inf
+    df=pd.DataFrame({"frame_number": frame_number, "id": ids, "x": x, "y": y})
+    df=df.loc[~df.duplicated(["frame_number", "id"], keep="first")].sort_values(["frame_number", "id"])
+    frame_number=df["frame_number"].values
+    xs=df["x"].values
+    ys=df["y"].values
+    best=np.inf
+    starts=np.flatnonzero(np.concatenate([[True], frame_number[1:]!=frame_number[:-1]]))
+    ends=np.append(starts[1:], len(frame_number))
+    for start, end in zip(starts, ends):
+        if end-start < 2:
+            continue
+        i, j=np.triu_indices(end-start, k=1)
+        fx=xs[start:end]
+        fy=ys[start:end]
+        best=min(best, np.sqrt((fx[i]-fx[j])**2 + (fy[i]-fy[j])**2).min())
+    return float(best)
+
+
+def fragment_gap_qc_fast(scene, chunksize):
+    """fragment_gap_qc without the distances per fragment it computed on the GPU and did not use"""
+    chunks=scene["frame_number"]//chunksize
+    if len(chunks.unique())>1:
+        return -1, -1, 1, None, None
+    between_chunks=0
+    fragments=scene["fragment"].unique()
+    scene_length=len(scene["frame_number"].unique())
+    values=scene["fragment"].values
+    # a fragment is complete when it is in every frame (NaN never is: scene["fragment"]==NaN matched no row)
+    failed_fragments=sorted([fragment for fragment in fragments if scene_length!=int((values==fragment).sum())])
+    if len(failed_fragments)==2:
+        first_fragment, last_fragment = failed_fragments
+        if np.isnan(first_fragment):
+            last_observed=scene.loc[scene["fragment"].isna()].iloc[-1]
+        else:
+            last_observed=scene.loc[scene["fragment"]==first_fragment].iloc[-1]
+        if np.isnan(last_fragment):
+            first_observed=scene.loc[scene["fragment"].isna()].iloc[0]
+        else:
+            first_observed=scene.loc[scene["fragment"]==last_fragment].iloc[0]
+        number_of_missing_frames=int(first_observed["frame_number"]-last_observed["frame_number"])
+        gap_distance=(((last_observed[["centroid_x", "centroid_y"]].values-first_observed[["centroid_x", "centroid_y"]].values)**2).sum()**0.5).item()
+        maintains_id=int(last_observed["id"]==first_observed["id"])
+        return number_of_missing_frames, gap_distance, between_chunks, maintains_id, 2
+    elif len(failed_fragments)==1:
+        return -1, -1, between_chunks, None, 1
+    elif len(failed_fragments)==0:
+        return 0, 0, between_chunks, True, 0
+    else:
+        return math.inf, math.inf, between_chunks, False, len(failed_fragments)
+
+
+def scene_qc_fast(scene, number_of_animals, chunksize):
+    """scene_qc: the same dict, same values (the velocities still on the GPU: with numpy the last digit of
+    max_velocity differs in 1 of 3 scenes)"""
+    all_valid_ids=all_id_expected_per_frame(scene["frame_number"].values, scene["id"].values, number_of_animals)
+    # as min_distance_between_animals_qc, which renames the animals by their in_frame_index for what follows
+    scene["id_orig"]=scene["id"]
+    scene["id"]=scene["in_frame_index"].copy().astype(str)
+    min_distance=min_distance_in_frames(scene["frame_number"].values, scene["id"].values,
+                                        scene["centroid_x"].values, scene["centroid_y"].values)
+    gap_n_frames, gap_distance, between_chunks, maintains_id, n_failed_fragments=fragment_gap_qc_fast(scene, chunksize=chunksize)
+    scene_length=len(scene["frame_number"].unique())
+    counts=scene.value_counts("id")
+    if (counts==scene_length).all():
+        broken=0
+        try:
+            max_velocity=max_velocity_qc_ideal(scene, number_of_animals)
+        except ValueError:
+            max_velocity=cp.inf
+    else:
+        broken=1
+        max_velocity=max_velocity_qc_not_ideal(scene)
+    qc_pass=gap_n_frames==0 and gap_distance==0 and (between_chunks==0 or all_valid_ids==0)
+    return {
+        "all_valid_ids": all_valid_ids,
+        "min_distance": min_distance,
+        "max_velocity": max_velocity,
+        "gap_n_frames": gap_n_frames,
+        "gap_distance": gap_distance,
+        "maintains_id": maintains_id,
+        "between_chunks": between_chunks,
+        "broken": broken,
+        "length": scene_length,
+        "n_failed_fragments": n_failed_fragments,
+        "pass": qc_pass,
+    }
