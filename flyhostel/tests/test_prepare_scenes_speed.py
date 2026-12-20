@@ -4,6 +4,7 @@ it replaces gave (same rows, values, order and index), on random tables with the
 """
 import numpy as np
 import pandas as pd
+import pytest
 
 from flyhostel.data.human_validation.utils import frame_slices
 
@@ -43,6 +44,46 @@ def test_frame_slices_unsorted_table():
 def test_frame_slices_empty():
     df=pd.DataFrame({"frame_number": np.array([], dtype=np.int64)})
     assert [len(s) for s in frame_slices(df, [0, 5], [3, 9])]==[0, 0]
+
+
+def qc_table(rng, number_of_animals, n_frames=600, chunksize=50):
+    """make-identogram's table before the QC: local identities (0, repeated, out of range at times), fragments that
+    change, YOLOv7 rows (modified), frames with fewer / more flies and frames without any (the NaN rows of
+    annotate_nan_frames)"""
+    rows=[]
+    fragments=list(range(number_of_animals))
+    next_fragment=number_of_animals
+    for frame_number in range(n_frames):
+        if rng.random() < 0.03:
+            rows.append((frame_number, np.nan, 0, np.nan, np.nan, 0.0, 0.0))
+            continue
+        if rng.random() < 0.05:
+            fragments[int(rng.integers(number_of_animals))]=next_fragment
+            next_fragment+=1
+        n=number_of_animals if rng.random() > 0.08 else int(rng.integers(1, number_of_animals+2))
+        lids=list(rng.permutation(number_of_animals)+1) if number_of_animals > 1 else [0]
+        for i in range(n):
+            lid=lids[i % len(lids)]
+            if rng.random() < 0.03:
+                lid=int(rng.integers(0, number_of_animals+2))
+            fragment=fragments[i % number_of_animals] if rng.random() > 0.01 else np.nan
+            rows.append((frame_number, float(lid), lid, fragment, float(rng.random() < 0.01), rng.random()*500, rng.random()*500))
+    df=pd.DataFrame(rows, columns=["frame_number", "identity", "local_identity", "fragment", "modified", "x", "y"])
+    df["chunk"]=df["frame_number"]//chunksize
+    return df
+
+
+@pytest.mark.parametrize("number_of_animals", [1, 2, 6])
+def test_frame_qc_as_the_loop(number_of_animals, tmp_path, monkeypatch):
+    from flyhostel.data.human_validation.qc import analyze_experiment, analyze_experiment_vectorized
+    monkeypatch.chdir(tmp_path)   # analyze_experiment writes its log there
+    df=qc_table(np.random.default_rng(number_of_animals), number_of_animals)
+    before=df.copy()
+    got=analyze_experiment_vectorized(df, number_of_animals=number_of_animals, chunksize=50)
+    pd.testing.assert_frame_equal(df, before)
+    expected=analyze_experiment(df.copy(), number_of_animals=number_of_animals, chunksize=50, n_jobs=1)
+    assert len(got)==600 and not got["qc"].all() and got["qc"].any()
+    pd.testing.assert_frame_equal(got.reset_index(drop=True), expected.reset_index(drop=True))
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -102,6 +143,20 @@ def prepare_modules(monkeypatch):
     # generate_validation_video opens the store at chunk 50, which the synthetic recording (3 chunks) lacks: every
     # video failed (the error is logged, not raised) and no scene was made. Open it at chunk 0 here
     monkeypatch.setattr(video, "VideoCapture", lambda store_path, chunk: VideoCapture(store_path, 0))
+
+
+def test_same_outputs_as_the_loops(prepare_modules, experiment_copy, tmp_path, monkeypatch):
+    """the numpy versions and --no-videos give what the loops with videos gave"""
+    troubled(experiment_copy)
+    before=str(tmp_path / "loops")
+    after=str(tmp_path / "numpy")
+    prepare_scenes(before, monkeypatch, videos=True, loops=True)
+    prepare_scenes(after, monkeypatch, videos=False, loops=False)
+    a=outputs(before)
+    b=outputs(after)
+    assert sorted(a)==sorted(b) and len(a)==9
+    for name in a:
+        assert a[name]==b[name], name
 
 
 def test_no_videos_same_scenes(prepare_modules, experiment_copy, tmp_path, monkeypatch):

@@ -21,6 +21,13 @@ from flyhostel.utils.cvat import (
 
 logger=logging.getLogger()
 TRACKING_FIELDS=["modified", "fragment", "x", "y"]
+
+
+def use_loops():
+    """FLYHOSTEL_VALIDATION_LOOPS=1: make-identogram and auto-annotate-qc run their former per-row / per-frame / per-pair
+    loops instead of the numpy versions that replaced them (same results, kept to compare and as a way back)"""
+    return os.environ.get("FLYHOSTEL_VALIDATION_LOOPS", "0")=="1"
+
 FIELD="local_identity"
 
 

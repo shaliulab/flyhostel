@@ -175,3 +175,78 @@ def analyze_experiment(df, number_of_animals, chunksize, n_jobs=1):
     )
     qc=pd.concat(qc, axis=0)
     return qc
+
+
+QC_FEATURES=["local_identity", "identity", "chunk", "fragment", "modified", "frame_number", "x", "y"]
+QC_COLUMNS=["frame_number", "yolov7_qc", "all_found_qc", "all_id_expected_qc", "first_frame_idx_qc", "last_frame_idx_qc",
+            "inter_qc", "qc"]
+
+
+def analyze_experiment_vectorized(df, number_of_animals, chunksize):
+    """
+    analyze_experiment's table (one row per frame, same columns, values and order) computed with numpy over the whole
+    table instead of one Python call per frame (~3.5 min of a 6X night, ~8 min of an 18X).
+
+    As generate_consecutive_windows, the values are cast to int32 first, so frames without flies (rows of NaN made by
+    annotate_nan_frames) compare as they did. The tests of unisex_qc, per frame (= group of rows of one chunk and
+    frame_number):
+        yolov7: no row has modified != 0; all_found: number_of_animals rows;
+        all_id_expected: the local identities, sorted, are 1..number_of_animals (0 with one animal);
+        first / last_frame_idx: not the first / last frame of a chunk;
+        inter: every fragment of the frame is among the fragments of the frame before it (the first frame passes);
+        qc: yolov7 and all_found and inter and (first_frame_idx or all_id_expected), the same term twice as there.
+    df is not changed.
+    """
+    if number_of_animals > 62:
+        return analyze_experiment(df.copy(), number_of_animals=number_of_animals, chunksize=chunksize)
+    chunk=df["chunk"].values
+    frame_numbers=df["frame_number"].values
+    if len(df) > 1 and not ((chunk[1:] > chunk[:-1]) | ((chunk[1:]==chunk[:-1]) & (frame_numbers[1:] >= frame_numbers[:-1]))).all():
+        df=df.sort_values(["chunk", "frame_number"])
+    values=df[QC_FEATURES].values.astype(np.int32)
+    n_rows=values.shape[0]
+    if n_rows==0:
+        return pd.DataFrame({column: [] for column in QC_COLUMNS})
+
+    keys=values[:, [QC_FEATURES.index("chunk"), QC_FEATURES.index("frame_number")]]
+    new_frame=np.ones(n_rows, dtype=bool)
+    new_frame[1:]=(keys[1:]!=keys[:-1]).any(axis=1)
+    starts=np.flatnonzero(new_frame)
+    frame_index=np.cumsum(new_frame)-1
+    rows_per_frame=np.diff(np.append(starts, n_rows))
+
+    local_identity=values[:, INDICES["identity"]].astype(np.int64)
+    fragment=values[:, INDICES["fragment"]].astype(np.int64)
+    frame_number=values[starts, INDICES["frame_number"]]
+
+    yolov7_pass=np.logical_and.reduceat(values[:, INDICES["modified"]]==0, starts)
+    all_found_pass=rows_per_frame==number_of_animals
+    if number_of_animals > 1:
+        # sorted == [1..N]: N rows, all in 1..N, all different (their bits make 2**N - 1)
+        in_range=(local_identity >= 1) & (local_identity <= number_of_animals)
+        bits=np.where(in_range, np.left_shift(1, np.clip(local_identity-1, 0, 62)), 0)
+        all_id_expected_pass=all_found_pass & np.logical_and.reduceat(in_range, starts) \
+            & (np.bitwise_or.reduceat(bits, starts)==(1 << number_of_animals)-1)
+    else:
+        all_id_expected_pass=all_found_pass & np.logical_and.reduceat(local_identity==0, starts)
+    first_frame_idx_pass=frame_number % chunksize != 0
+    last_frame_idx_pass=frame_number % chunksize != (chunksize-1)
+
+    # inter: is (frame k, fragment f) among the (frame k-1, fragments of k-1)?
+    key=(frame_index.astype(np.int64) << 32) | (fragment & 0xffffffff)
+    key_before=((frame_index.astype(np.int64)+1) << 32) | (fragment & 0xffffffff)
+    inter_qc_pass=np.logical_and.reduceat(np.isin(key, key_before), starts)
+    inter_qc_pass[0]=True
+
+    first_or_id=first_frame_idx_pass | all_id_expected_pass
+    qc=yolov7_pass & all_found_pass & inter_qc_pass & first_or_id & first_or_id
+    return pd.DataFrame({
+        "frame_number": frame_number.astype(np.int64),
+        "yolov7_qc": yolov7_pass,
+        "all_found_qc": all_found_pass,
+        "all_id_expected_qc": all_id_expected_pass,
+        "first_frame_idx_qc": first_frame_idx_pass,
+        "last_frame_idx_qc": last_frame_idx_pass,
+        "inter_qc": inter_qc_pass,
+        "qc": qc,
+    })

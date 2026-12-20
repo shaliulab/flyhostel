@@ -15,8 +15,8 @@ from flyhostel.utils.utils import (
     get_dbfile,
     get_chunksize,
 )
-from flyhostel.data.human_validation.utils import load_tracking_data, FIELD, frame_slices
-from flyhostel.data.human_validation.qc import analyze_experiment
+from flyhostel.data.human_validation.utils import load_tracking_data, FIELD, frame_slices, use_loops
+from flyhostel.data.human_validation.qc import analyze_experiment, analyze_experiment_vectorized
 from flyhostel.data.human_validation.video import generate_validation_video, write_scene_without_video, recording_frames
 from flyhostel.data.pose.ethogram.utils import annotate_bouts, annotate_bout_duration
 
@@ -80,12 +80,15 @@ def annotate_for_validation(
 
     logger.debug("Running QC of experiment %s", experiment)
 
-    qc=analyze_experiment(
-        df.copy(),
-        number_of_animals=number_of_animals,
-        chunksize=chunksize,
-        n_jobs=n_jobs,
-    )
+    if use_loops():
+        qc=analyze_experiment(
+            df.copy(),
+            number_of_animals=number_of_animals,
+            chunksize=chunksize,
+            n_jobs=n_jobs,
+        )
+    else:
+        qc=analyze_experiment_vectorized(df, number_of_animals=number_of_animals, chunksize=chunksize)
     qcs=[col for col in qc.columns if col != "frame_number"]
     qc["chunk"]=qc["frame_number"]//chunksize
 
