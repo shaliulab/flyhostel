@@ -17,7 +17,7 @@ from flyhostel.utils.utils import (
 )
 from flyhostel.data.human_validation.utils import load_tracking_data, FIELD, frame_slices
 from flyhostel.data.human_validation.qc import analyze_experiment
-from flyhostel.data.human_validation.video import generate_validation_video
+from flyhostel.data.human_validation.video import generate_validation_video, write_scene_without_video, recording_frames
 from flyhostel.data.pose.ethogram.utils import annotate_bouts, annotate_bout_duration
 
 logger=logging.getLogger(__name__)
@@ -34,10 +34,15 @@ def annotate_for_validation(
         min_frame_number=None,
         max_frame_number=None,
         cache=False,
+        videos=True,
     ):
     """
     Generate movies capturing each scene where validation may be needed based on heuristics and QC
     It is the entrypoint of make-identogram
+
+    videos=False (make-identogram --no-videos): each scene gets its csv and manifest, what auto-annotate-qc and
+    the validator app read, but no video (export-images, which makes CVAT's images, needs them). Scenes whose
+    frame count cannot be told from the recording's index are still made with their video.
 
     QC is performed in analyze_experiment
     Then frames with some QC problem are saved as videos,
@@ -114,6 +119,14 @@ def annotate_for_validation(
     # these could be fetched inside generate_validation_video
     # but we save lots of lookups to the dbfile this way
     kwargs=dict(chunksize=chunksize, framerate=framerate, number_of_animals=number_of_animals)
+    if not videos:
+        recorded=recording_frames(experiment)
+        with_video=[
+            d for d in tqdm(data)
+            if not write_scene_without_video(experiment, d["qc_result"], movies_folder, recorded, chunksize, format=format)
+        ]
+        logger.info("%s scenes without video, %s with", len(data)-len(with_video), len(with_video))
+        data=with_video
     joblib.Parallel(n_jobs=n_jobs)(
         joblib.delayed(
             generate_validation_video

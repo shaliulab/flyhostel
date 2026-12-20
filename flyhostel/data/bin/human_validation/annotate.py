@@ -16,6 +16,9 @@ def get_parser():
     ap.add_argument("--max-frame-number", default=None, type=int)
     ap.add_argument("--n-jobs", dest="n_jobs", type=int, default=-2)
     ap.add_argument("--cache", action="store_true", default=False)
+    ap.add_argument("--no-videos", dest="videos", action="store_false", default=True,
+                    help="write each scene's csv and manifest (what auto-annotate-qc and the validator app read) but "
+                         "no mp4: much faster; export-images needs the videos")
     return ap
 
 def main():
@@ -37,7 +40,8 @@ def main():
         n_jobs=args.n_jobs,
         cache=args.cache,
         min_frame_number=args.min_frame_number,
-        max_frame_number=args.max_frame_number
+        max_frame_number=args.max_frame_number,
+        videos=args.videos,
     )
 
 if __name__ == "__main__":

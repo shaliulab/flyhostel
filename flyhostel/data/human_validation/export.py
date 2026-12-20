@@ -26,6 +26,11 @@ def list_video(scene_number, folder):
         path=glob.glob(pattern)[0]
     except IndexError as error:
         logger.error(f"{pattern} not found")
+        if glob.glob(f"{folder}/movies/*{str(scene_number).zfill(10)}*.mp4.csv"):
+            raise FileNotFoundError(
+                f"{pattern} not found: make-identogram ran with --no-videos (the validator's Prepare scenes does "
+                "unless PREPARE_VIDEOS=1); run it again without it to export images"
+            ) from error
         raise error
     return path
 

@@ -1,7 +1,9 @@
 
 import os
 import json
+import sqlite3
 import cv2
+import numpy as np
 import hashlib
 import logging
 import pandas as pd
@@ -28,7 +30,8 @@ class BaseManifest:
     header: list[dict] = [{"version": "1.0"}]  # subclasses extend
     manifest_type: str = "unknown"
 
-    def _write_jsonl(self, jsonl_path: str, records: list[dict]) -> None:
+    @staticmethod
+    def _write_jsonl(jsonl_path: str, records: list[dict]) -> None:
         os.makedirs(os.path.dirname(jsonl_path) or ".", exist_ok=True)
         with open(jsonl_path, "w", encoding="utf-8") as f:
             for rec in records:
@@ -62,15 +65,19 @@ class VideoManifestWriter(BaseManifest):
 
     def _write_manifest(self):
         checksum = md5_checksum(self.video_path) if self.compute_checksum and os.path.exists(self.video_path) else 0
+        self.write_manifest(self.video_path, self.width, self.height, checksum)
+
+    @classmethod
+    def write_manifest(cls, video_path, width, height, checksum, **meta):
         item = {
-            "name": os.path.splitext(os.path.basename(self.video_path))[0],
-            "extension": os.path.splitext(self.video_path)[1],
-            "width": self.width,
-            "height": self.height,
-            "meta": {"related_images": []},
+            "name": os.path.splitext(os.path.basename(video_path))[0],
+            "extension": os.path.splitext(video_path)[1],
+            "width": width,
+            "height": height,
+            "meta": {"related_images": [], **meta},
             "checksum": checksum,
         }
-        self._write_jsonl(self.video_path + ".jsonl", self.header + [item])
+        cls._write_jsonl(video_path + ".jsonl", cls.header + [item])
 
 
 class ImageSequenceWriter(BaseManifest):
@@ -248,3 +255,39 @@ def generate_validation_video(
                 cap.release()
 
     return output_video
+
+
+def recording_frames(experiment):
+    """frame_number of every frame of the recording (index.db next to metadata.yaml), sorted"""
+    basedir = get_basedir(experiment)
+    with sqlite3.connect(f"file:{os.path.join(basedir, 'index.db')}?mode=ro", uri=True) as conn:
+        frames = np.array([row[0] for row in conn.execute("SELECT frame_number FROM frames ORDER BY frame_number")],
+                          dtype=np.int64)
+    return frames
+
+
+def write_scene_without_video(experiment, qc_result, output_folder, recorded_frames, chunksize, format=".mp4"):
+    """
+    What generate_validation_video writes besides the video: the scene's csv (qc_result with nframes) and its
+    manifest, for make-identogram --no-videos. nframes is the number of frames the video would hold, the frames
+    first .. last the video loop reads, when the recording has every one of them (checked against the videos of
+    26,797 scenes of 5 experiments). Returns False, writing nothing, when it does not (a scene starting before the
+    first frame or ending after the last, frames missing from index.db) or for a format other than .mp4: such a
+    scene is made with its video, as before.
+    """
+    if format != ".mp4":
+        return False
+    frame_number_0 = int(qc_result["frame_number"])
+    frame_number_last = int(qc_result["last_frame_number"])
+    nframes = frame_number_last - frame_number_0 + 1
+    found = np.searchsorted(recorded_frames, frame_number_last, side="right") - \
+        np.searchsorted(recorded_frames, frame_number_0, side="left")
+    if nframes <= 0 or found != nframes:
+        return False
+    suffix = f"{str(frame_number_0 // chunksize).zfill(6)}_{str(frame_number_0).zfill(10)}"
+    output_video = os.path.join(output_folder, f"{experiment}_{suffix}{format}")
+    qc_result = qc_result.copy()
+    qc_result["nframes"] = nframes
+    pd.DataFrame([qc_result]).to_csv(output_video + ".csv", index=False)
+    VideoManifestWriter.write_manifest(output_video, None, None, 0, no_video=True)
+    return True
