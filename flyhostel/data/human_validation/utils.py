@@ -9,7 +9,8 @@ from flyhostel.utils import (
     get_chunksize,
     get_number_of_animals,
 )
-from flyhostel.data.human_validation.set_0_identity import set_0_identity_to_negative
+import joblib
+from flyhostel.data.human_validation.set_0_identity import set_0_identity_to_negative, set_0_identity_to_negative_inplace
 from flyhostel.utils.utils import (
     get_first_frame,
     get_last_frame,
@@ -126,8 +127,13 @@ def load_data(experiment, tracking_fields, min_frame_number=None, max_frame_numb
     """
 
     dbfile = get_dbfile(get_basedir(experiment))
+    chunksize=get_chunksize(dbfile=dbfile)
+    return _load_range(dbfile, tracking_fields, chunksize, min_frame_number, max_frame_number)
 
-    with sqlite3.connect(dbfile) as conn:
+
+def _load_range(dbfile, tracking_fields, chunksize, min_frame_number, max_frame_number):
+    """load_data of the frames min_frame_number .. max_frame_number-1 (all frames with None)"""
+    with sqlite3.connect(f"file:{dbfile}?mode=ro", uri=True) as conn:
         logger.debug("Loading from %s - IDENTITY", dbfile)
         identity=load_identity(conn,
             min_frame_number=min_frame_number,
@@ -146,8 +152,6 @@ def load_data(experiment, tracking_fields, min_frame_number=None, max_frame_numb
             max_frame_number=max_frame_number
         )
 
-    chunksize=get_chunksize(dbfile=dbfile)
-
     store_index["t"]=store_index["frame_time"]/1000
     data=identity.merge(roi0, on=["frame_number", "in_frame_index"]).sort_values(["frame_number", "fragment"])
     data["chunk"]=data["frame_number"]//chunksize
@@ -155,6 +159,31 @@ def load_data(experiment, tracking_fields, min_frame_number=None, max_frame_numb
 
     # Annotate time of frame number
     data=data.merge(store_index[["frame_number", "t"]], on=["frame_number"])
+    return data
+
+
+def load_data_parallel(experiment, tracking_fields, min_frame_number, max_frame_number, n_jobs=1, chunks_per_part=10):
+    """
+    load_data read in parts of chunks_per_part chunks by n_jobs processes: the same table, row for row (a row joins
+    only rows of its frame and the multi-column sort is stable). A part with only NULLs in a column gives it the type
+    object (None), where the whole read gave float64 (NaN): such a column is given float64 back.
+    """
+    dbfile = get_dbfile(get_basedir(experiment))
+    chunksize=get_chunksize(dbfile=dbfile)
+    step=int(chunksize)*chunks_per_part
+    edges=list(range(min_frame_number - min_frame_number % step + step, max_frame_number, step))
+    bounds=[min_frame_number] + edges + [max_frame_number]
+    ranges=list(zip(bounds[:-1], bounds[1:]))
+    n_jobs=max(1, min(joblib.effective_n_jobs(n_jobs), len(ranges)))
+    parts=joblib.Parallel(n_jobs=n_jobs)(
+        joblib.delayed(_load_range)(dbfile, tracking_fields, chunksize, first, last) for first, last in ranges
+    )
+    data=pd.concat(parts, axis=0, ignore_index=True)
+    for column in data.columns:
+        if data[column].dtype == object:
+            values=data[column].dropna()
+            if len(values) and values.map(lambda v: isinstance(v, (int, float, np.integer, np.floating))).all():
+                data[column]=data[column].astype(np.float64)
     return data
 
 
@@ -214,12 +243,17 @@ def load_tracking_data(
             df=df.loc[(df["frame_number"] < max_frame_number)]
     else:
         os.makedirs(folder, exist_ok=True)
-        df=load_data(
-            experiment, TRACKING_FIELDS,
-            min_frame_number=min_frame_number,
-            max_frame_number=max_frame_number
-        )
-        df = set_0_identity_to_negative(df.copy(), field=FIELD, n_jobs=n_jobs)
+        if use_loops():
+            df=load_data(
+                experiment, TRACKING_FIELDS,
+                min_frame_number=min_frame_number,
+                max_frame_number=max_frame_number
+            )
+            df = set_0_identity_to_negative(df.copy(), field=FIELD, n_jobs=n_jobs)
+        else:
+            # the same table, read by n_jobs processes, and its local identities 0 numbered without a loop per row
+            df=load_data_parallel(experiment, TRACKING_FIELDS, min_frame_number, max_frame_number, n_jobs=n_jobs)
+            df = set_0_identity_to_negative_inplace(df, field=FIELD)
         if cache:
             df.reset_index(drop=True).to_feather(output_path_feather_df)
 

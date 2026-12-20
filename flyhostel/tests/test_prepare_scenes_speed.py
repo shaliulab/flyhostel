@@ -2,11 +2,15 @@
 Prepare scenes (make-identogram + auto-annotate-qc) without the slow loops: each faster function gives what the code
 it replaces gave (same rows, values, order and index), on random tables with the cases real data has.
 """
+import os
+import sqlite3
+
 import numpy as np
 import pandas as pd
 import pytest
 
 from flyhostel.data.human_validation.utils import frame_slices
+from flyhostel.tests import synthetic_experiment as synthetic
 
 
 def tracking_table(rng, n_frames=400, number_of_animals=3, first_frame=0):
@@ -134,16 +138,67 @@ def test_scene_qc_as_before():
     assert (table["between_chunks"]==1).any() and (table["broken"]==1).any()
 
 
+def identity_table(rng, n_frames=500, number_of_animals=4):
+    """load_data's table: sorted by frame and fragment, local identity 0 in stretches of frames, NaN fragments"""
+    rows=[]
+    zero=False
+    for frame_number in range(n_frames):
+        if rng.random() < 0.05:
+            zero=not zero
+        for i in range(number_of_animals):
+            if rng.random() < 0.03:
+                continue
+            fragment=float(i*10 + frame_number//60) if rng.random() > 0.03 else np.nan
+            lid=0 if zero and i < 2 and rng.random() < 0.9 else i+1
+            rows.append((frame_number, i, lid, fragment, rng.random()))
+    df=pd.DataFrame(rows, columns=["frame_number", "in_frame_index", "local_identity", "fragment", "x"])
+    df["identity"]=df["local_identity"]
+    return df.sort_values(["frame_number", "fragment"])
+
+
+def test_set_0_identity_as_the_loop(tmp_path, monkeypatch):
+    from flyhostel.data.human_validation import set_0_identity as s0
+    monkeypatch.chdir(tmp_path)
+    os.makedirs("logs")   # the loop writes one yaml per scene there
+    rng=np.random.default_rng(5)
+    for k in range(4):
+        df=identity_table(rng)
+        expected=s0.set_0_identity_to_negative(df.copy(), field="local_identity", n_jobs=1)
+        assert (expected["local_identity"] < 0).any() and expected["fragment"].isna().any()
+        pd.testing.assert_frame_equal(s0.set_0_identity_to_negative_vectorized(df.copy(), field="local_identity"), expected)
+        pd.testing.assert_frame_equal(s0.set_0_identity_to_negative_inplace(df.copy(), field="local_identity"), expected)
+        # in another order the in-place version goes through the copying one
+        shuffled=df.sample(frac=1, random_state=k)
+        expected=s0.set_0_identity_to_negative(shuffled.copy(), field="local_identity", n_jobs=1)
+        pd.testing.assert_frame_equal(s0.set_0_identity_to_negative_inplace(shuffled.copy(), field="local_identity"), expected)
+    # no local identity 0: unchanged, no column scene, as the loop
+    df=identity_table(rng)
+    df.loc[df["local_identity"]==0, "local_identity"]=7
+    pd.testing.assert_frame_equal(s0.set_0_identity_to_negative_inplace(df.copy(), field="local_identity"),
+                                  s0.set_0_identity_to_negative(df.copy(), field="local_identity", n_jobs=1))
+
+
+@pytest.mark.parametrize("null_part", [False, True])
+def test_parallel_load_as_load_data(experiment_copy, null_part):
+    from flyhostel.data.human_validation.utils import load_data, load_data_parallel, TRACKING_FIELDS
+    if null_part:
+        # a part where a column is all NULL (object there, float64 in the whole read)
+        with sqlite3.connect(synthetic.dbfile_path(experiment_copy)) as conn:
+            conn.execute(f"UPDATE ROI_0 SET modified=NULL WHERE frame_number < {synthetic.CHUNKSIZE}")
+    expected=load_data(synthetic.EXPERIMENT, TRACKING_FIELDS, 0, synthetic.N_FRAMES)
+    got=load_data_parallel(synthetic.EXPERIMENT, TRACKING_FIELDS, 0, synthetic.N_FRAMES, n_jobs=2, chunks_per_part=1)
+    assert len(got)==2*synthetic.N_FRAMES
+    pd.testing.assert_frame_equal(got, expected)
+    # ranges not starting / ending at a part's edge
+    pd.testing.assert_frame_equal(
+        load_data_parallel(synthetic.EXPERIMENT, TRACKING_FIELDS, 7, 101, n_jobs=3, chunks_per_part=1),
+        load_data(synthetic.EXPERIMENT, TRACKING_FIELDS, 7, 101))
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # make-identogram + auto-annotate-qc end to end on the synthetic recording, made harder to track
 # ---------------------------------------------------------------------------------------------------------------
 import glob
-import os
-import sqlite3
-
-import pytest
-
-from flyhostel.tests import synthetic_experiment as synthetic
 
 
 def troubled(basedir):
