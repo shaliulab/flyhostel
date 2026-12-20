@@ -224,3 +224,20 @@ def load_tracking_data(
     # Then, the all_id_expected_qc can flag it as problematic
     df=annotate_nan_frames(df, min_frame_number, max_frame_number, chunksize)
     return df
+
+
+def frame_slices(df, firsts, lasts):
+    """
+    For each inclusive range [first, last] of frame numbers, the rows of df in it, in df's order and with its index:
+    what df.loc[(df["frame_number"] >= first) & (df["frame_number"] <= last)] gives. When df is sorted by frame_number
+    (as load_tracking_data returns it) the rows are found by bisection, instead of a scan of the whole table per range
+    (make-identogram and auto-annotate-qc did one per scene: ~18 min each on an 18X night); else with those masks.
+    """
+    frame_number=df["frame_number"].values
+    firsts=np.asarray(firsts)
+    lasts=np.asarray(lasts)
+    if len(frame_number) > 1 and not (frame_number[1:] >= frame_number[:-1]).all():
+        return [df.loc[(df["frame_number"] >= first) & (df["frame_number"] <= last)] for first, last in zip(firsts, lasts)]
+    starts=np.searchsorted(frame_number, firsts, side="left")
+    ends=np.searchsorted(frame_number, lasts, side="right")
+    return [df.iloc[start:max(start, end)] for start, end in zip(starts, ends)]

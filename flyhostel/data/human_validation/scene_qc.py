@@ -21,14 +21,13 @@ import cupy as cp
 
 
 from .qc import all_id_expected_qc
-from flyhostel.data.human_validation.utils import load_tracking_data
+from flyhostel.data.human_validation.utils import load_tracking_data, frame_slices
 from flyhostel.data.interactions.neighbors_gpu import compute_distance_between_all_ids, find_closest_pair
 from flyhostel.utils import (
     get_basedir,
     get_dbfile,
     get_chunksize,
     get_number_of_animals,
-    get_id_prefix,
 )
 
 pd.set_option("display.max_rows", 1000)
@@ -298,27 +297,28 @@ def annotate_scene_quality(experiment, folder, n_jobs=-2, sample_size=None):
         cache=True
     )
 
-    tracking_data["id"]=get_id_prefix(experiment) + "|" + tracking_data["identity"].astype(str).str.zfill(2)
+    # (the scenes take their ids from local_identity: the column "id" of identities this made was not used)
     manifests=sorted(glob.glob(f"{folder}/movies/{experiment}*jsonl"))
     if sample_size is not None:
         manifests=manifests[:sample_size]
 
-    kwargs=[]
-    manifests_todo=[]
+    todo=[]
     for manifest in tqdm(manifests):
         key=os.path.join(os.path.dirname(manifest), os.path.splitext(os.path.basename(manifest))[0])
         output_yaml = key + "_qc.yaml"
         if os.path.exists(output_yaml):
             continue
-        
-        row=pd.read_csv(key + ".csv")
-        scene_start=int(row["frame_number"])
-        scene_length=int(row["nframes"])
 
-        scene=tracking_data.loc[
-            (tracking_data["frame_number"] >= scene_start) & (tracking_data["frame_number"] <= scene_start+scene_length),
-            ["local_identity", "frame_number", "x","y", "in_frame_index", "fragment"]
-        ]
+        row=pd.read_csv(key + ".csv")
+        todo.append((manifest, int(row["frame_number"]), int(row["nframes"])))
+
+    # frames scene_start .. scene_start+scene_length (one more than the scene's), as before
+    slices=frame_slices(tracking_data, [start for _, start, _ in todo], [start+length for _, start, length in todo])
+    columns=["local_identity", "frame_number", "x","y", "in_frame_index", "fragment"]
+    kwargs=[]
+    manifests_todo=[]
+    for (manifest, scene_start, scene_length), scene in zip(todo, slices):
+        scene=scene[columns].copy()
         scene.columns=["id", "frame_number", "centroid_x", "centroid_y", "in_frame_index", "fragment"]
         kwargs.append({"scene": scene, "scene_start": scene_start, "manifest": manifest, "number_of_animals": number_of_animals, "chunksize": chunksize})
         manifests_todo.append(manifest)

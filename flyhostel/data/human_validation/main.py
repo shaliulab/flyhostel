@@ -15,7 +15,7 @@ from flyhostel.utils.utils import (
     get_dbfile,
     get_chunksize,
 )
-from flyhostel.data.human_validation.utils import load_tracking_data, FIELD
+from flyhostel.data.human_validation.utils import load_tracking_data, FIELD, frame_slices
 from flyhostel.data.human_validation.qc import analyze_experiment
 from flyhostel.data.human_validation.video import generate_validation_video
 from flyhostel.data.pose.ethogram.utils import annotate_bouts, annotate_bout_duration
@@ -98,13 +98,8 @@ def annotate_for_validation(
     qc_fail.to_csv(output_path_csv)
 
     data=[]
-    for i, qc_result in qc_fail.iterrows():
-        frame_number_0=qc_result["frame_number"]
-        frame_number_last=qc_result["last_frame_number"]
-        tracking_data=df.loc[
-            (df["frame_number"]>=frame_number_0) &
-            (df["frame_number"]<=frame_number_last)
-        ]
+    slices=frame_slices(df, qc_fail["frame_number"].values, qc_fail["last_frame_number"].values)
+    for (i, qc_result), tracking_data in zip(qc_fail.iterrows(), slices):
         if df.shape[0]>0:
             data.append({"qc_result": qc_result, "tracking_data": tracking_data})
 
